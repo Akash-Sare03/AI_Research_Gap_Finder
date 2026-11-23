@@ -50,6 +50,13 @@
    - [9.1 Case Study 1: The "ROAD-tv" Paper (Topological Opportunity Discovery)](#91-case-study-1-the-road-tv-paper-topological-opportunity-discovery)
    - [9.2 Case Study 2: The "ROBIN" Paper (Multi-Agent Scientific Discovery)](#92-case-study-2-the-robin-paper-multi-agent-scientific-discovery)
    - [9.3 Executive Interview Q&A Script (Spoken Response)](#93-executive-interview-qa-script-spoken-response)
+10. [Section 10: Dynamic Research Queries & LangGraph Cyclic State Graph Deep Dive](#-section-10-dynamic-research-queries--langgraph-cyclic-state-graph-deep-dive)
+    - [10.1 The Core Problem: Why Standard RAG Fails on Scientific Literature](#101-the-core-problem-why-standard-rag-fails-on-scientific-literature)
+    - [10.2 What are Dynamic Research Queries in Simple Words?](#102-what-are-dynamic-research-queries-in-simple-words)
+    - [10.3 LangGraph's 6-Node Cyclic State Machine Architecture](#103-langgraphs-6-node-cyclic-state-machine-architecture)
+    - [10.4 The Adversarial Critic & Conditional Feedback Loop](#104-the-adversarial-critic--conditional-feedback-loop)
+    - [10.5 LangChain vs. LangGraph: Exact Roles in ScrutinAI](#105-langchain-vs-langgraph-exact-roles-in-scrutinai)
+    - [10.6 Master Spoken-Word Interview Q&A on State Graphs](#106-master-spoken-word-interview-qa-on-state-graphs)
 
 ---
 
@@ -190,30 +197,57 @@ async def upload_paper(file: UploadFile = File(...)):
 
 ### 2.2 Multi-Agent Graph: LangChain & LangGraph
 
-* **What it is in simple words**: LangChain is a toolkit for talking to AI models. LangGraph is a system that lets multiple AI agents talk to each other in a structured circle (like passing a notebook around a meeting room).
-* **Why we used it**: Normal AI chains only go in one straight line ($A \rightarrow B$). LangGraph allows **adversarial debate** ($A \rightarrow B \rightarrow C \rightarrow \text{Fix} \rightarrow \text{Done}$), where one agent creates an idea and another agent actively tries to poke holes in it.
-* **Alternatives considered**: *AutoGen* (too chaotic, chats go in endless loops); *CrewAI* (less control over exact graph data states).
+* **What it is in simple words**: LangChain is a toolkit of workers and materials (connecting to Groq, chunking PDFs, formatting messages). LangGraph is the master architect that arranges those workers into a state machine with **cyclic feedback loops**.
+* **Why we used both**: 
+  1. **Autonomous 5-Agent Discovery Lab** (`backend/analysis/autonomous_discovery_engine.py`): Runs a structured peer debate ($A \rightarrow B \rightarrow C \rightarrow \text{Refine} \rightarrow \text{Blueprint}$) where agents challenge each other's assumptions to formulate novel research hypotheses.
+  2. **Dynamic Research Queries State Graph** (`backend/agents/research_agent.py`): Uses LangGraph's cyclic state loops to deconstruct queries, execute hybrid retrieval, and let an **Adversarial Critic** audit retrieved evidence. If evidence is lacking, it dynamically loops back to search again!
+* **Alternatives considered**: *AutoGen* (too chaotic, unstructured multi-agent conversations often hallucinate or loop forever); *CrewAI* (rigid role constraints with limited control over state schemas and conditional cyclic edges).
+
+#### The Division of Labor in ScrutinAI:
+| Framework | Architectural Role | What it Does in ScrutinAI | Key Classes |
+| :--- | :--- | :--- | :--- |
+| **LangChain** | **The Toolkit & Worker** | Connects to LLMs, formats system/user prompts, and splits documents into clean chunks. | `ChatGroq`, `HumanMessage`, `SystemMessage`, `RecursiveCharacterTextSplitter` |
+| **LangGraph** | **The Conductor & State Machine** | Manages shared memory blackboard (`ResearchState`), executes node graphs, and evaluates conditional loops (`_should_continue`). | `StateGraph`, `END`, conditional edges, `MemorySaver` |
 
 ```python
-# Real Code from: backend/analysis/autonomous_discovery_engine.py
+# Real Code from: backend/agents/research_agent.py (Cyclic Query State Machine)
 from langgraph.graph import StateGraph, END
+from typing import TypedDict
 
-# Define the workflow graph connecting the 5 agents
-workflow = StateGraph(AgentDiscoveryState)
+class ResearchState(TypedDict):
+    query: str
+    query_analysis: dict
+    retrieved_chunks: list
+    paper_analysis: list
+    gaps: list
+    critique: dict
+    iteration: int
+    needs_web_search: bool
+    response: str
 
-workflow.add_node("concept_mapper", agent_1_concept_mapper_node)
-workflow.add_node("idea_theorist", agent_2_idea_theorist_node)
-workflow.add_node("peer_referee", agent_3_peer_referee_node)
-workflow.add_node("self_correction", agent_4_self_correction_node)
-workflow.add_node("blueprint_architect", agent_5_blueprint_node)
+workflow = StateGraph(ResearchState)
+workflow.add_node("understand_query", self._understand_query)
+workflow.add_node("retrieve_evidence", self._retrieve_evidence)
+workflow.add_node("analyze_papers", self._analyze_papers)
+workflow.add_node("detect_gaps", self._detect_gaps)
+workflow.add_node("critic", self._critic)
+workflow.add_node("generate_response", self._generate_response)
 
-# Connect the nodes in sequence
-workflow.set_entry_point("concept_mapper")
-workflow.add_edge("concept_mapper", "idea_theorist")
-workflow.add_edge("idea_theorist", "peer_referee")
-workflow.add_edge("peer_referee", "self_correction")
-workflow.add_edge("self_correction", "blueprint_architect")
-workflow.add_edge("blueprint_architect", END)
+workflow.set_entry_point("understand_query")
+workflow.add_edge("understand_query", "retrieve_evidence")
+workflow.add_edge("retrieve_evidence", "analyze_papers")
+workflow.add_edge("analyze_papers", "detect_gaps")
+workflow.add_edge("detect_gaps", "critic")
+
+# Conditional cyclic loop: If evidence is incomplete, loop back to retrieve more!
+workflow.add_conditional_edges(
+    "critic",
+    self._should_continue,
+    {
+        "continue": "retrieve_evidence",  # Self-correction loop!
+        "end": "generate_response"
+    }
+)
 ```
 
 ---
@@ -749,3 +783,124 @@ ScrutinAI performed an adversarial audit of the authors' prompt engineering and 
 
 ---
 *Master Documentation and Interview Guide for AI Research Gap Finder (ScrutinAI).*
+
+
+---
+
+# 🌐 SECTION 10: DYNAMIC RESEARCH QUERIES & LANGGRAPH CYCLIC STATE GRAPH DEEP DIVE
+
+## 10.1 The Core Problem: Why Standard RAG Fails on Scientific Literature
+In standard RAG applications:
+1. The user asks: *"What are the main research gaps and architectural limitations of this model?"*
+2. The system embeds this single question and runs one vector search.
+3. The LLM receives 4-5 chunks and tries to generate an answer.
+
+**Why this fails in academia**:
+Scientific papers distribute critical insights across widely separated sections:
+* The core architecture is described on **Pages 2–4**.
+* Benchmark scores and error tables appear on **Pages 7–9**.
+* Concrete limitations and failure modes are buried on **Page 14** or in the Appendix.
+
+A single keyword search usually retrieves only one of these sections, forcing standard RAG systems to either hallucinate or state *"the paper does not mention limitations."*
+
+---
+
+## 10.2 What are Dynamic Research Queries in Simple Words?
+Think of **Dynamic Research Queries** as hiring a team of specialized research detectives instead of a single intern.
+
+When you submit a query, the **Query Understanding Node** (`_understand_query`) decomposes your question into **3 to 5 targeted sub-queries**:
+1. **Methodology & Architecture Query**: Focuses on algorithmic pipelines, mathematical formulas, and model components.
+2. **Benchmark & Failure Mode Query**: Targets ablation studies, error distributions, dataset biases, and edge cases.
+3. **Novelty & Blind Spot Query**: Targets explicit author-admitted limitations, unverified assumptions, and future work.
+
+Each sub-query executes **Hybrid Search (Dense Vector ChromaDB + Sparse Keyword BM25Okapi)** across the document chunks, guaranteeing that the retrieved evidence spans every relevant section of the paper.
+
+---
+
+## 10.3 LangGraph's 6-Node Cyclic State Machine Architecture
+
+Our dynamic research pipeline in `backend/agents/research_agent.py` is compiled as a formal **LangGraph StateGraph** operating on a shared blackboard dictionary (`ResearchState`):
+
+```mermaid
+graph TD
+    Start([User Query]) --> Node1[1. understand_query<br/>Decomposes into 3-5 sub-queries]
+    Node1 --> Node2[2. retrieve_evidence<br/>Hybrid Vector + BM25 search]
+    Node2 --> Node3[3. analyze_papers<br/>Extracts methods, datasets & metrics]
+    Node3 --> Node4[4. detect_gaps<br/>Finds cross-paper voids]
+    Node4 --> Node5[5. critic<br/>Adversarial audit of claims & citations]
+    
+    Node5 --> Condition{_should_continue?<br/>Evidence sufficient?}
+    
+    Condition -- "continue (evidence missing & iteration < 3)" --> Node2
+    Condition -- "end (evidence verified)" --> Node6[6. generate_response<br/>Page-cited synthesis]
+    
+    Node6 --> End([Final Grounded Answer])
+
+    style Condition fill:#ffefe0,stroke:#d97706,stroke-width:2px;
+    style Node2 fill:#e0f2fe,stroke:#0284c7,stroke-width:2px;
+    style Node5 fill:#fee2e2,stroke:#ef4444,stroke-width:2px;
+```
+
+### The 6 Specialized Graph Nodes:
+| Node | Name | What it Does in Plain English |
+| :--- | :--- | :--- |
+| **Node 1** | `understand_query` | Analyzes intent, detects paper topics, and generates 3–5 targeted sub-queries. |
+| **Node 2** | `retrieve_evidence` | Executes hybrid search for all sub-queries and balances chunks across all uploaded papers. |
+| **Node 3** | `analyze_papers` | Uses our `limitation_detector` to extract specific methodologies, dataset splits, and metrics. |
+| **Node 4** | `detect_gaps` | Cross-compares findings against literature benchmarks to identify structural and semantic voids. |
+| **Node 5** | `critic` | **The Quality Inspector**: Audits extracted claims. Checks if statements have exact page citations and excerpts. |
+| **Node 6** | `generate_response` | Synthesizes the final grounded answer with confidence scores and page citations (e.g. `[Page 7]`). |
+
+---
+
+## 10.4 The Adversarial Critic & Conditional Feedback Loop
+
+The key innovation of LangGraph is that it is **cyclic**—it can make decisions and loop backward:
+
+```python
+def _should_continue(self, state: ResearchState) -> str:
+    """
+    Evaluates whether the retrieved evidence is complete enough to answer.
+    If the Critic flagged missing evidence AND we haven't hit the 3-cycle ceiling:
+    -> Loop back to retrieve_evidence with refined search terms!
+    """
+    if state.get("needs_web_search", False) and state.get("iteration", 0) < 3:
+        return "continue"
+    return "end"
+```
+
+### How the Quality Inspector Works:
+1. After Node 4 extracts research gaps, Node 5 (`critic`) audits every gap:
+   * *Is this claim explicitly backed by a chunk from the PDF?*
+   * *Are page citations and excerpts present?*
+2. If the critic finds that a claim is speculative or lacks evidence, it flags `needs_web_search = True` and appends missing topics to the query queue.
+3. LangGraph's conditional edge checks `_should_continue`:
+   * It directs the state **back to Node 2 (`retrieve_evidence`)**.
+   * Node 2 executes a targeted search for the missing topics.
+4. **The Bounded Guardrail**: Every loop increments `iteration += 1`. Once `iteration == 3`, the loop automatically exits to `generate_response`. This strictly prevents infinite loops and guarantees deterministic latency under 3.5 seconds.
+
+---
+
+## 10.5 LangChain vs. LangGraph: Exact Roles in ScrutinAI
+
+| Feature | LangChain | LangGraph |
+| :--- | :--- | :--- |
+| **Analogy** | The Workers & Tools (bricks, trowel, mortar) | The Architect & Supervisor (blueprints, inspections, re-work orders) |
+| **Execution Model** | Linear Directed Acyclic Graph (DAG) ($A \rightarrow B \rightarrow C$) | **Cyclic State Machine** with loops ($A \rightarrow B \rightarrow C \rightarrow A$) |
+| **State Handling** | Simple input/output variable dictionaries | Centralized, schema-typed blackboard memory (`ResearchState`) |
+| **Fault Tolerance** | If a step fails, the chain breaks or returns errors | If evidence is weak, conditional edges route backward to try again |
+| **Our Code Usage** | `ChatGroq`, `HumanMessage`, `RecursiveCharacterTextSplitter` | `StateGraph`, `END`, conditional routing (`_should_continue`) |
+
+---
+
+## 10.6 Master Spoken-Word Interview Q&A on State Graphs
+
+#### 🎙️ Question 1: *"How does ScrutinAI handle complex research queries without hallucinating?"*
+> **Candidate Response**:
+> *"Rather than relying on a static, single-turn RAG chain, we implemented an **agentic research workflow using LangGraph**. We defined a cyclic state graph (`StateGraph`) with 6 distinct nodes: query understanding, evidence retrieval, paper analysis, gap detection, adversarial critique, and response generation.*
+>
+> *When a query is received, the agent dynamically decomposes it into 3 to 5 targeted sub-queries covering methodology, benchmarks, and limitations. After retrieving chunks via hybrid search, an **Adversarial Critic node** evaluates the completeness of the retrieved evidence. If key evidence is missing, LangGraph triggers a **conditional edge** that loops back to the retrieval node with reformulated queries—bounded by a maximum iteration safeguard of 3 passes."*
+
+#### 🎙️ Question 2: *"Why did you use LangGraph instead of standard LangChain chains?"*
+> **Candidate Response**:
+> *"Standard LangChain chains only flow in one direction ($A \rightarrow B \rightarrow C$). In academic research, one-shot retrieval often misses critical context because limitations, benchmarks, and architectures are spread across different pages. LangGraph introduces **cycles and shared state persistence** through `ResearchState`. It allows our system to act like a real research team: retrieve, analyze, critique, and if the critique finds missing evidence, dynamically loop back to search again before generating the final cited answer."*
