@@ -1,5 +1,6 @@
 """Tests for sliding-window API rate limits and daily LLM budget caps (LLM10 / Unbounded Consumption)."""
 
+from backend.core.auth import GuestQuotaTracker
 from backend.security.rate_limiter import SlidingWindowRateLimiter
 from backend.security.security_config import security_config
 
@@ -29,3 +30,20 @@ def test_daily_llm_budget_enforced(monkeypatch):
     allowed, rem = limiter.check_and_increment_daily_budget("guest")
     assert allowed is False
     assert rem == 0
+
+
+def test_guest_quota_tracker_per_user_and_shared_pool_caps():
+    tracker = GuestQuotaTracker(max_free_ops=3, max_global_daily_ops=5)
+    # Guest 1 uses 3 trials -> 4th is blocked for user_trial_exhausted
+    for _ in range(3):
+        assert tracker.check_and_increment("guest_1.2.3.4")["allowed"] is True
+    r_block_u1 = tracker.check_and_increment("guest_1.2.3.4")
+    assert r_block_u1["allowed"] is False
+    assert r_block_u1["reason"] == "user_trial_exhausted"
+
+    # Guest 2 gets remaining 2 global ops, then hits shared global pool cap
+    assert tracker.check_and_increment("guest_5.6.7.8")["allowed"] is True
+    assert tracker.check_and_increment("guest_5.6.7.8")["allowed"] is True
+    r_block_global = tracker.check_and_increment("guest_5.6.7.8")
+    assert r_block_global["allowed"] is False
+    assert r_block_global["reason"] == "global_pool_exhausted"

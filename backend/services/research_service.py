@@ -361,6 +361,143 @@ class ResearchService:
                 "is_duplicate": False,
             }
 
+    def process_and_ingest_extracted_pages(
+        self,
+        filename: str,
+        pages: List[Dict[str, Any]],
+        file_hash: Optional[str] = None,
+        title: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Process and ingest pre-extracted PDF pages (used when binary PDF exceeds serverless
+        4.5MB gateway limits) with identical SHA-256 deduplication, sanitization, and workspace isolation.
+        """
+        from ..security import document_scanner
+
+        user_scope = self._normalize_scope(user_id)
+        safe_base = os.path.basename((filename or "paper.pdf").replace("\\", "/"))
+        try:
+            if not pages:
+                return {
+                    "status": "error",
+                    "error": "No readable text pages were extracted from this PDF.",
+                    "chunk_count": 0,
+                    "filename": safe_base,
+                }
+
+            sanitized_pages: List[Dict[str, Any]] = []
+            joined_chunks = []
+            for idx, page in enumerate(pages[:security_config.MAX_PDF_PAGES]):
+                p_num = int(page.get("page_number") or (idx + 1))
+                raw_txt = str(page.get("content") or "")
+                clean_txt = prompt_injection_detector.sanitize_untrusted_content(
+                    raw_txt,
+                    source_label=f"client_pdf_p{p_num}",
+                    user_id=user_scope,
+                ).sanitized_text
+                if clean_txt.strip():
+                    sanitized_pages.append({"page_number": p_num, "content": clean_txt})
+                    joined_chunks.append(clean_txt)
+
+            if not sanitized_pages:
+                return {
+                    "status": "error",
+                    "error": "No extractable text found in the PDF (scanned image-only PDFs require OCR).",
+                    "chunk_count": 0,
+                    "filename": safe_base,
+                }
+
+            computed_hash = (file_hash or "").strip().lower()
+            if not re.match(r"^[0-9a-f]{64}$", computed_hash):
+                computed_hash = hashlib.sha256("\n".join(joined_chunks).encode("utf-8")).hexdigest()
+
+            existing = self.vectorstore.find_paper_by_hash(computed_hash, user_id=user_scope)
+            if existing:
+                return {
+                    "status": "skipped",
+                    "message": f"Paper '{safe_base}' already indexed (SHA-256: {computed_hash[:12]}...). Duplicate upload skipped.",
+                    "paper_id": existing.get("paper_id"),
+                    "filename": safe_base,
+                    "title": existing.get("title") or safe_base,
+                    "file_hash": computed_hash,
+                    "chunk_count": existing.get("chunk_count", 0),
+                    "is_duplicate": True,
+                }
+
+            paper_id = document_scanner.derive_safe_paper_stem(safe_base)
+            if self.vectorstore.paper_exists_for_other_user(paper_id, user_id=user_scope):
+                short_u = hashlib.sha256(user_scope.encode("utf-8")).hexdigest()[:6]
+                paper_id = f"{paper_id}_{short_u}"
+
+            raw_title = (title or "").strip() or os.path.splitext(safe_base)[0].replace("_", " ").replace("-", " ")
+            clean_title = prompt_injection_detector.sanitize_untrusted_content(
+                raw_title[:250], source_label="pdf_title", user_id=user_scope
+            ).sanitized_text
+
+            upload_ts = datetime.utcnow().isoformat() + "Z"
+            paper_obj = {
+                "paper_id": paper_id,
+                "user_id": user_scope,
+                "owner_id": user_scope,
+                "file_name": safe_base,
+                "original_filename": safe_base,
+                "file_hash": computed_hash,
+                "title": clean_title or safe_base,
+                "authors": "",
+                "year": "",
+                "total_pages": len(sanitized_pages),
+                "processed_at": upload_ts,
+                "upload_timestamp": upload_ts,
+                "document_status": "active",
+                "pages": sanitized_pages,
+            }
+
+            chunks = self.processor.splitter.split_document(paper_obj)
+            safe_u = re.sub(r'[^a-zA-Z0-9_-]', '_', user_scope).lower()
+            for chunk in chunks:
+                raw_cid = chunk.get("chunk_id", "")
+                if not raw_cid.startswith(f"{safe_u}_"):
+                    chunk["chunk_id"] = f"{safe_u}_{raw_cid}"
+                chunk["metadata"]["paper_id"] = paper_id
+                chunk["metadata"]["chunk_id"] = chunk["chunk_id"]
+                chunk["metadata"]["user_id"] = user_scope
+                chunk["metadata"]["owner_id"] = user_scope
+                chunk["metadata"]["document_id"] = computed_hash
+                chunk["metadata"]["original_filename"] = safe_base
+                chunk["metadata"]["upload_timestamp"] = upload_ts
+                chunk["metadata"]["document_status"] = "active"
+
+            self._evict_paper_cache(paper_id, user_id=user_scope)
+            existing_ids = self.vectorstore.get_paper_ids(user_id=user_scope)
+            if paper_id in existing_ids:
+                self.vectorstore.delete_paper(paper_id, user_id=user_scope)
+
+            prepared = self.processor.prepare_for_indexing(chunks)
+            self.vectorstore.add_chunks(prepared)
+
+            return {
+                "status": "success",
+                "message": f"Successfully ingested and indexed '{safe_base}' (extracted mode).",
+                "paper_id": paper_id,
+                "filename": safe_base,
+                "title": paper_obj["title"],
+                "authors": "",
+                "year": "",
+                "file_hash": computed_hash,
+                "chunk_count": len(chunks),
+                "total_pages": len(sanitized_pages),
+                "is_duplicate": False,
+            }
+        except Exception as e:
+            return {
+                "status": "error",
+                "error": str(e),
+                "filename": safe_base,
+                "chunk_count": 0,
+                "is_duplicate": False,
+            }
+
     # -------------------------------------------------------------------------
     # FLOW 2: Interactive Grounded RAG Chat (With Token-Saving Q&A Cache)
     # -------------------------------------------------------------------------

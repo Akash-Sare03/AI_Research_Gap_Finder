@@ -79,3 +79,48 @@ def test_cross_user_paper_access_returns_403(monkeypatch):
         headers={"Authorization": f"Bearer {alice_token}"},
     )
     assert resp.status_code == 403
+
+
+def test_extracted_upload_enforces_traversal_and_page_limits(monkeypatch):
+    from backend.services.research_service import research_service
+
+    # Path traversal rejected
+    r_trav = client.post(
+        "/api/upload/extracted",
+        json={"filename": "../../etc/passwd.pdf", "pages": [{"page_number": 1, "content": "Hello"}]},
+    )
+    assert r_trav.status_code == 400
+
+    # Excess pages rejected
+    monkeypatch.setattr(security_config, "MAX_PDF_PAGES", 2)
+    r_pages = client.post(
+        "/api/upload/extracted",
+        json={
+            "filename": "large_paper.pdf",
+            "pages": [
+                {"page_number": 1, "content": "Page 1"},
+                {"page_number": 2, "content": "Page 2"},
+                {"page_number": 3, "content": "Page 3"},
+            ],
+        },
+    )
+    assert r_pages.status_code == 400
+
+    # Valid extracted payload dispatches cleanly to service
+    called = {}
+    monkeypatch.setattr(
+        research_service,
+        "process_and_ingest_extracted_pages",
+        lambda **kw: called.update(kw) or {"status": "success", "paper_id": "large_paper", "chunk_count": 2},
+    )
+    r_ok = client.post(
+        "/api/upload/extracted",
+        json={
+            "filename": "large_paper.pdf",
+            "title": "Large Agricultural Study",
+            "pages": [{"page_number": 1, "content": "PMFBY study excerpt"}],
+        },
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "success"
+    assert called["filename"] == "large_paper.pdf"

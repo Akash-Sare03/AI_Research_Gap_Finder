@@ -499,33 +499,92 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> Dict[str, A
     return user
 
 
-class GuestQuotaTracker:
-    """Tracks daily usage per guest session/client IP to allow 12 free trial operations."""
+def resolve_client_ip(request: Optional[Request]) -> str:
+    """Resolve real client IP behind Vercel / Render proxies."""
+    if not request:
+        return "unknown_client"
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    x_real = request.headers.get("x-real-ip", "").strip()
+    if x_real:
+        return x_real
+    return request.client.host if request.client else "unknown_client"
 
-    def __init__(self, max_free_ops: int = 12):
+
+class GuestQuotaTracker:
+    """
+    Tracks daily usage per guest session/client IP (12 free trial operations)
+    and enforces an optional shared daily developer-key budget across all guests.
+    """
+
+    def __init__(self, max_free_ops: int = 12, max_global_daily_ops: Optional[int] = None):
         self.max_free_ops = max_free_ops
+        self.max_global_daily_ops = (
+            max_global_daily_ops
+            if max_global_daily_ops is not None
+            else int(os.getenv("MAX_GUEST_DAILY_GLOBAL_OPS", "180"))
+        )
         self._usage: Dict[str, Dict[str, Any]] = {}
+        self._global_usage: Dict[str, Any] = {"date": datetime.now().strftime("%Y-%m-%d"), "count": 0}
         self._lock = threading.Lock()
+
+    def get_status(self, client_id: str) -> Dict[str, Any]:
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        with self._lock:
+            record = self._usage.get(client_id, {"date": today_str, "count": 0})
+            user_count = record["count"] if record.get("date") == today_str else 0
+            g_count = self._global_usage["count"] if self._global_usage.get("date") == today_str else 0
+
+        user_remaining = max(0, self.max_free_ops - user_count)
+        global_remaining = max(0, self.max_global_daily_ops - g_count)
+        effective_remaining = min(user_remaining, global_remaining)
+        return {
+            "used": user_count,
+            "remaining": effective_remaining,
+            "max": self.max_free_ops,
+            "global_remaining": global_remaining,
+        }
 
     def check_and_increment(self, client_id: str) -> Dict[str, Any]:
         today_str = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
+            if self._global_usage.get("date") != today_str:
+                self._global_usage = {"date": today_str, "count": 0}
             record = self._usage.get(client_id, {"date": today_str, "count": 0})
-            if record["date"] != today_str:
+            if record.get("date") != today_str:
                 record = {"date": today_str, "count": 0}
-            if record["count"] >= self.max_free_ops:
+
+            if self._global_usage["count"] >= self.max_global_daily_ops:
                 return {
                     "allowed": False,
+                    "reason": "global_pool_exhausted",
                     "used": record["count"],
                     "remaining": 0,
                     "max": self.max_free_ops,
                 }
+
+            if record["count"] >= self.max_free_ops:
+                return {
+                    "allowed": False,
+                    "reason": "user_trial_exhausted",
+                    "used": record["count"],
+                    "remaining": 0,
+                    "max": self.max_free_ops,
+                }
+
             record["count"] += 1
             self._usage[client_id] = record
+            self._global_usage["count"] += 1
+            user_rem = max(0, self.max_free_ops - record["count"])
+            global_rem = max(0, self.max_global_daily_ops - self._global_usage["count"])
             return {
                 "allowed": True,
+                "reason": "",
                 "used": record["count"],
-                "remaining": max(0, self.max_free_ops - record["count"]),
+                "remaining": min(user_rem, global_rem),
                 "max": self.max_free_ops,
             }
 
@@ -537,7 +596,8 @@ def get_user_llm_key(request: Request, authorization: Optional[str] = Header(Non
     """
     Retrieve API key for active user.
     - If user has configured their own Groq API key: returns their decrypted personal key (unlimited).
-    - If user is in Guest mode or has not configured a key: allows up to 12 free trial operations per day.
+    - If user is in Guest mode or has not configured a key: allows up to 12 free trial operations per day
+      using the backend developer preview key (GROQ_API_KEY / DEVELOPER_GROQ_API_KEY).
     """
     user_data = get_current_user_optional(authorization)
     if user_data:
@@ -545,8 +605,22 @@ def get_user_llm_key(request: Request, authorization: Optional[str] = Header(Non
         if full_user and full_user.get("api_key") and full_user["api_key"].strip():
             return full_user["api_key"].strip()
 
-    # Guest or user without own custom key: check 12-trial quota
-    client_ip = request.client.host if request.client else "unknown_client"
+    developer_key = (
+        Config.GROQ_API_KEY
+        or os.getenv("GROQ_API_KEY", "").strip()
+        or os.getenv("DEVELOPER_GROQ_API_KEY", "").strip()
+    )
+    if not developer_key:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Developer preview key (GROQ_API_KEY) is not configured on the backend server yet. "
+                "Please sign in with your email/Gmail and add your personal Groq API key, or configure GROQ_API_KEY in Vercel Environment Variables."
+            ),
+        )
+
+    # Guest or logged-in user without personal key: check 12-trial & shared daily budget
+    client_ip = resolve_client_ip(request)
     client_id = user_data["email"] if user_data else f"guest_{client_ip}"
 
     quota_res = guest_quota.check_and_increment(client_id)
@@ -556,19 +630,18 @@ def get_user_llm_key(request: Request, authorization: Optional[str] = Header(Non
             outcome="blocked",
             severity="low",
             user_id=user_data["email"] if user_data else "guest",
+            details={"reason": quota_res.get("reason", "")},
         )
-        raise HTTPException(
-            status_code=429,
-            detail=(
+        if quota_res.get("reason") == "global_pool_exhausted":
+            detail_msg = (
+                "Today's shared free guest preview quota has expired due to high traffic. "
+                "Please sign in with your email/Gmail and enter your own free Groq API key (takes 30 seconds at console.groq.com) for unlimited analysis!"
+            )
+        else:
+            detail_msg = (
                 "You have used your 12 free guest preview operations for today using the developer API key. "
-                "To continue with unlimited PhD-level research analysis, please sign in or register with your email and add your free Groq API key (takes 30 seconds at console.groq.com)!"
-            ),
-        )
+                "To continue with unlimited research analysis, please sign in or register with your email/Gmail and add your own free Groq API key!"
+            )
+        raise HTTPException(status_code=429, detail=detail_msg)
 
-    if not Config.GROQ_API_KEY:
-        raise HTTPException(
-            status_code=400,
-            detail="No developer preview key configured. Please enter your personal Groq API key in Settings.",
-        )
-
-    return Config.GROQ_API_KEY
+    return developer_key

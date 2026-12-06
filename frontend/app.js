@@ -239,6 +239,19 @@ function initNetworkMonitor() {
 // -----------------------------------------------------------------------------
 // Authenticated API Fetch Wrapper with Global Error Handling & Guest Limits
 // -----------------------------------------------------------------------------
+async function parseJsonSafely(res) {
+  const rawText = await res.text();
+  if (!rawText) return {};
+  try {
+    return JSON.parse(rawText);
+  } catch (e) {
+    return {
+      _nonJson: true,
+      detail: rawText.slice(0, 220),
+    };
+  }
+}
+
 async function authFetch(url, options = {}) {
   if (!navigator.onLine) {
     showToast('Network offline. Action paused.', 'warning');
@@ -266,10 +279,15 @@ async function authFetch(url, options = {}) {
     }
 
     if (res.status === 429) {
-      const errData = await res.json().catch(() => ({}));
+      const errData = await parseJsonSafely(res);
       const msg = errData.detail || 'Free trial or Groq API rate limit reached.';
       showToast(msg, 'warning');
-      openApiKeyModal(msg);
+      fetchGuestQuota();
+      if (!state.user) {
+        openAuthModal();
+      } else {
+        openApiKeyModal(msg);
+      }
       throw new Error(msg);
     }
 
@@ -885,6 +903,87 @@ async function handleFiles(files) {
   }
 }
 
+async function computeFileSha256Hex(arrayBuffer) {
+  if (!window.crypto || !window.crypto.subtle) return '';
+  try {
+    const digest = await window.crypto.subtle.digest('SHA-256', arrayBuffer);
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+  } catch (e) {
+    return '';
+  }
+}
+
+async function extractPdfPagesClientSide(file) {
+  const arrayBuffer = await file.arrayBuffer();
+  const fileHash = await computeFileSha256Hex(arrayBuffer);
+
+  // Lazy-load PDF.js ESM only when a PDF exceeds Vercel's 4.5MB upload limit
+  const pdfjs = await import('https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs');
+  if (pdfjs.GlobalWorkerOptions) {
+    pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
+  }
+
+  const loadingTask = pdfjs.getDocument({ data: arrayBuffer });
+  const pdf = await loadingTask.promise;
+  const maxPages = Math.min(pdf.numPages || 0, 150);
+  const pages = [];
+
+  for (let p = 1; p <= maxPages; p++) {
+    const page = await pdf.getPage(p);
+    const textContent = await page.getTextContent();
+    const pageStr = (textContent.items || []).map(item => item.str || '').join(' ').replace(/\s+/g, ' ').trim();
+    if (pageStr) {
+      pages.push({ page_number: p, content: pageStr });
+    }
+  }
+
+  let title = '';
+  try {
+    const meta = await pdf.getMetadata();
+    if (meta && meta.info && meta.info.Title) {
+      title = String(meta.info.Title).trim();
+    }
+  } catch (e) {}
+
+  return {
+    filename: file.name,
+    title: title || file.name.replace(/\.pdf$/i, ''),
+    file_hash: fileHash,
+    pages: pages
+  };
+}
+
+async function uploadExtractedLargePdf(file) {
+  if (elements.uploadStepSubtext) {
+    elements.uploadStepSubtext.textContent = 'Large PDF (>4.2MB) detected — extracting text safely in browser...';
+  }
+  const payload = await extractPdfPagesClientSide(file);
+  if (!payload.pages || payload.pages.length === 0) {
+    throw new Error('This PDF exceeds Vercel\'s 4.5MB serverless upload limit and contains no extractable text (scanned image PDF).');
+  }
+
+  elements.uploadProgressBar.style.width = '75%';
+  elements.uploadPctLabel.textContent = '75%';
+  if (elements.uploadStepSubtext) {
+    elements.uploadStepSubtext.textContent = `Indexing ${payload.pages.length} extracted pages...`;
+  }
+
+  const res = await authFetch(`${API_BASE}/api/upload/extracted`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await parseJsonSafely(res);
+  if (!res.ok) {
+    if (res.status === 413) {
+      throw new Error('Extracted PDF text exceeds serverless payload limit. Please upload a smaller PDF.');
+    }
+    throw new Error(data.detail || data.error || 'Upload failed');
+  }
+  return data;
+}
+
 async function uploadSinglePaper(file) {
   elements.uploadProgressBox.style.display = 'block';
   elements.uploadProgressBar.style.width = '10%';
@@ -892,8 +991,8 @@ async function uploadSinglePaper(file) {
   elements.uploadPctLabel.textContent = '10%';
   if (elements.uploadStepSubtext) elements.uploadStepSubtext.textContent = 'Step 1/4: Reading document structure...';
 
-  const formData = new FormData();
-  formData.append('file', file);
+  const VERCEL_SAFE_BINARY_BYTES = 4.2 * 1024 * 1024;
+  const isVercelHost = window.location.hostname.endsWith('.vercel.app');
 
   // Progressive steps animation
   const stepTimer = setInterval(() => {
@@ -910,16 +1009,32 @@ async function uploadSinglePaper(file) {
   }, 400);
 
   try {
-    const res = await authFetch(`${API_BASE}/api/upload`, {
-      method: 'POST',
-      body: formData
-    });
+    let data;
+    if (isVercelHost && file.size > VERCEL_SAFE_BINARY_BYTES) {
+      data = await uploadExtractedLargePdf(file);
+    } else {
+      const formData = new FormData();
+      formData.append('file', file);
+
+      const res = await authFetch(`${API_BASE}/api/upload`, {
+        method: 'POST',
+        body: formData
+      });
+
+      if (res.status === 413) {
+        // Fallback transparently if edge proxy rejected raw binary size (e.g. >4.5MB on Vercel)
+        data = await uploadExtractedLargePdf(file);
+      } else {
+        data = await parseJsonSafely(res);
+        if (!res.ok) {
+          throw new Error(data.detail || data.error || `Upload failed (${res.status})`);
+        }
+      }
+    }
 
     clearInterval(stepTimer);
-    const data = await res.json();
-
-    if (!res.ok) {
-      throw new Error(data.detail || 'Upload failed');
+    if (data && data.status === 'error') {
+      throw new Error(data.error || data.message || 'Upload failed');
     }
 
     elements.uploadProgressBar.style.width = '100%';
@@ -1217,11 +1332,15 @@ async function sendChatMessage(query) {
     clearTimeout(t1);
     clearTimeout(t2);
 
-    const data = await res.json();
+    const data = await parseJsonSafely(res);
     thinkingBubble.remove();
 
     if (!res.ok) {
-      appendChatBubble('assistant', `**Error:** ${data.detail || data.error || 'Failed to generate answer'}`);
+      const errMsg = data.detail || data.error || 'Failed to generate answer';
+      appendChatBubble('assistant', `**Error:** ${errMsg}`);
+      if (res.status === 400 && errMsg.includes('GROQ_API_KEY') && !state.user) {
+        showToast('Sign in with your email/Gmail to add your own Groq API key.', 'info');
+      }
       return;
     }
 

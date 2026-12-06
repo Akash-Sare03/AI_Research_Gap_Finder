@@ -25,6 +25,7 @@ from ..core.auth import (
     get_current_user_optional,
     get_user_llm_key,
     verify_google_id_token,
+    resolve_client_ip,
     guest_quota,
 )
 from ..services.research_service import research_service
@@ -196,6 +197,18 @@ class QARequest(BaseModel):
     question: str
     paper_id: Optional[str] = None
 
+
+class ExtractedPageItem(BaseModel):
+    page_number: int
+    content: str
+
+
+class ExtractedPdfUploadRequest(BaseModel):
+    filename: str
+    title: Optional[str] = None
+    file_hash: Optional[str] = None
+    pages: List[ExtractedPageItem]
+
 # -----------------------------------------------------------------------------
 # Real Authentication & Google OAuth Endpoints
 # -----------------------------------------------------------------------------
@@ -277,42 +290,41 @@ def google_auth(req: GoogleAuthRequest, request: Request):
 @app.get("/api/auth/me")
 def get_auth_me(user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
     """Get authenticated user profile and API key status."""
+    has_dev_key = bool(
+        Config.GROQ_API_KEY
+        or os.getenv("GROQ_API_KEY", "").strip()
+        or os.getenv("DEVELOPER_GROQ_API_KEY", "").strip()
+    )
     if not user:
         return {
             "authenticated": False,
             "user": None,
-            "system_has_fallback_key": bool(Config.GROQ_API_KEY)
+            "system_has_fallback_key": has_dev_key,
         }
-    
+
     return {
         "authenticated": True,
         "user": user,
-        "system_has_fallback_key": bool(Config.GROQ_API_KEY)
+        "system_has_fallback_key": has_dev_key,
     }
+
 
 @app.get("/api/auth/guest-status")
 def get_guest_status(request: Request, user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    """Check remaining free preview operations for guest mode."""
-    from datetime import datetime
+    """Check remaining free preview operations for guest mode (real proxy IP aware)."""
     max_ops = getattr(guest_quota, "max_free_ops", 12)
     if user and user.get("has_api_key"):
         return {"is_unlimited": True, "remaining": "unlimited", "used": 0, "max": max_ops}
-    
-    client_ip = request.client.host if request.client else "unknown_client"
-    client_id = user['email'] if user else f"guest_{client_ip}"
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    record = guest_quota._usage.get(client_id, {"date": today_str, "count": 0})
-    if record["date"] != today_str:
-        count = 0
-    else:
-        count = record["count"]
-    
-    remaining = max(0, max_ops - count)
+
+    client_ip = resolve_client_ip(request)
+    client_id = user["email"] if user else f"guest_{client_ip}"
+    st = guest_quota.get_status(client_id)
     return {
         "is_unlimited": False,
-        "remaining": remaining,
-        "used": count,
-        "max": max_ops
+        "remaining": st["remaining"],
+        "used": st["used"],
+        "max": st["max"],
+        "global_remaining": st["global_remaining"],
     }
 
 @app.post("/api/auth/verify-key")
@@ -492,6 +504,44 @@ async def upload_batch_papers(
             })
 
     return {"results": results, "total_processed": len(results)}
+
+
+@app.post("/api/upload/extracted")
+def upload_extracted_pdf(
+    req: ExtractedPdfUploadRequest,
+    request: Request,
+    user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    """
+    Ingest pre-extracted PDF text pages when a binary PDF exceeds Vercel's 4.5MB serverless edge limit.
+    Enforces filename traversal rejection, page count limits, text caps, injection sanitization, and user isolation.
+    """
+    user_id = user["email"] if user else "guest"
+    _enforce_rate_limit(request, bucket="upload", max_per_minute=security_config.MAX_UPLOADS_PER_MINUTE, user_id=user_id)
+
+    if document_scanner.has_path_traversal(req.filename):
+        raise HTTPException(status_code=400, detail="Invalid filename: path traversal characters are not permitted.")
+    if not req.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF documents are supported.")
+    if not req.pages:
+        raise HTTPException(status_code=400, detail="No text pages provided in extracted PDF payload.")
+    if len(req.pages) > security_config.MAX_PDF_PAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"PDF page count ({len(req.pages)}) exceeds maximum allowed ({security_config.MAX_PDF_PAGES}).",
+        )
+
+    total_chars = sum(len(p.content or "") for p in req.pages)
+    if total_chars > 4_000_000:
+        raise HTTPException(status_code=413, detail="Extracted text payload exceeds maximum allowed character budget.")
+
+    return research_service.process_and_ingest_extracted_pages(
+        filename=req.filename,
+        pages=[{"page_number": p.page_number, "content": p.content} for p in req.pages],
+        file_hash=req.file_hash,
+        title=req.title,
+        user_id=user_id,
+    )
 
 @app.get("/api/papers")
 def list_papers(user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
