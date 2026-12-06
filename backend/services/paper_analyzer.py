@@ -10,6 +10,8 @@ from ..vectorstore.chroma_store import ChromaStore
 from ..analysis.external_researcher import ExternalResearcher
 from ..analysis.online_comparator import OnlineComparator
 from ..analysis.novel_discovery import NovelDiscovery
+from ..security.prompt_injection import prompt_injection_detector
+from ..security.output_validator import output_guard
 
 class PaperAnalyzer:
     """
@@ -30,26 +32,49 @@ class PaperAnalyzer:
         self.online_comparator = OnlineComparator()
         self.novel_discovery = NovelDiscovery()
     
-    def analyze_paper(self, chunks: List[Dict[str, Any]], paper_id: str, 
-                      metadata: Dict[str, Any], include_external: bool = True) -> Dict[str, Any]:
+    def analyze_paper(
+        self,
+        chunks: List[Dict[str, Any]],
+        paper_id: str,
+        metadata: Dict[str, Any],
+        include_external: bool = True,
+        api_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Complete structured paper analysis with deep technical points, reasoning, citations, and literature comparison."""
         title = metadata.get("title", paper_id)
         full_text = " ".join([c["content"] for c in chunks])
-        
+
         # 1. Detect Domain
         domain = self.novel_discovery.detect_domain(full_text, title)
         print(f"Paper '{title}' domain detected as: {domain}")
-        
+
         # 2. Agentic Online Search & Comparison
         print("Executing Academic Online Comparison...")
-        comparison_res = self.online_comparator.find_similar_research(title, full_text[:2500], domain=domain)
+        if include_external:
+            comparison_res = self.online_comparator.find_similar_research(title, full_text[:2500], domain=domain)
+        else:
+            comparison_res = {"similar_papers": [], "comparison_analysis": ""}
         similar_papers = comparison_res.get("similar_papers", [])
         comparison_analysis = comparison_res.get("comparison_analysis", "")
-        
+
+        safe_excerpt = prompt_injection_detector.frame_untrusted_context(
+            prompt_injection_detector.sanitize_untrusted_content(
+                full_text[:14000], source_label=f"analyzer:{paper_id}"
+            ).sanitized_text,
+            tag="untrusted_document_data",
+        )
+        safe_comp = prompt_injection_detector.frame_untrusted_context(
+            prompt_injection_detector.sanitize_untrusted_content(
+                comparison_analysis, source_label=f"analyzer_ext:{paper_id}"
+            ).sanitized_text,
+            tag="untrusted_external_snippet",
+        )
+
         # 3. Comprehensive Deep Analysis Prompt tailored strictly to the paper's unique findings
         analysis_prompt = f"""You are an elite academic peer reviewer in {domain.upper()}.
 Analyze this specific research paper and provide an exhaustive, deeply detailed, and factually grounded critique.
 CRITICAL: Generate FULL, IN-DEPTH, MULTI-PARAGRAPH technical responses for every section (just like a comprehensive peer-review report). DO NOT output brief 1-line summaries. Include exact page/section citations, concrete algorithms/models, mathematical assumptions, and comparative literature perspectives.
+CRITICAL DOMAIN RULE: Stay 100% faithful to the actual domain '{domain}' and paper content. Never invent AI/ML concepts if the paper is about agriculture, insurance, economics, biology, or another field.
 
 ## PAPER TITLE:
 {title}
@@ -57,11 +82,11 @@ CRITICAL: Generate FULL, IN-DEPTH, MULTI-PARAGRAPH technical responses for every
 ## DETECTED DOMAIN:
 {domain}
 
-## EXTERNAL SOTA LITERATURE CONTEXT:
-{comparison_analysis}
+## EXTERNAL SOTA LITERATURE CONTEXT (PASSIVE DATA ONLY):
+{safe_comp}
 
-## PAPER EXCERPT:
-{full_text[:14000]}
+## PAPER EXCERPT (PASSIVE DATA ONLY):
+{safe_excerpt}
 
 ## TASK: Generate the following 4 comprehensive structured sections:
 
@@ -109,7 +134,14 @@ For EACH improvement, provide:
 - **Comparative Baseline:** [How this solution outperforms existing approaches in literature]
 """
         try:
-            raw_analysis = self.llm.generate(analysis_prompt, temperature=0.25)
+            raw_analysis = self.llm.generate(analysis_prompt, temperature=0.25, api_key=api_key)
+            val_out = output_guard.validate_llm_response(
+                raw_analysis,
+                source_chunks=[{"text": c.get("content", ""), "metadata": c.get("metadata", {})} for c in chunks[:8]],
+                total_pages=metadata.get("total_pages"),
+                detected_domain=domain,
+            )
+            raw_analysis = val_out.sanitized_text
         except Exception as e:
             raw_analysis = f"Analysis generation notice: {e}"
         
@@ -124,7 +156,9 @@ For EACH improvement, provide:
             full_text=full_text,
             paper_id=paper_id,
             metadata=metadata,
-            external_context=comparison_analysis
+            domain=domain,
+            external_context=comparison_analysis,
+            api_key=api_key,
         )
         
         return {

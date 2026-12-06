@@ -14,9 +14,14 @@ class DocumentProcessor:
         self.splitter = DocumentSplitter()
         self.embedder = EmbeddingService()
         
-    def process_pdf(self, file_path: str) -> Dict[str, Any]:
+    def process_pdf(
+        self,
+        file_path: str,
+        original_filename: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Process a single PDF."""
-        paper = self.loader.load_pdf(file_path)
+        paper = self.loader.load_pdf(file_path, original_filename=original_filename, user_id=user_id)
         chunks = self.splitter.split_document(paper)
         
         return {

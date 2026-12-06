@@ -19,6 +19,52 @@ const state = {
 // Global Per-Paper Data Store (Strict Paper Isolation)
 const paperDataCache = {};
 
+// Client-Side XSS Sanitization Helpers (Zero-dependency DOMPurify-style defense)
+function sanitizeUrl(url) {
+  if (!url || typeof url !== 'string') return '#';
+  const trimmed = url.trim();
+  if (!trimmed) return '#';
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('/')) {
+    return trimmed;
+  }
+  return '#';
+}
+
+function sanitizeHtml(htmlStr) {
+  if (!htmlStr || typeof htmlStr !== 'string') return '';
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(htmlStr, 'text/html');
+    const blockedTags = new Set(['script', 'iframe', 'object', 'embed', 'applet', 'form', 'input', 'button', 'meta', 'base', 'link', 'style']);
+    doc.body.querySelectorAll('*').forEach(el => {
+      const tag = el.tagName.toLowerCase();
+      if (blockedTags.has(tag)) {
+        el.remove();
+        return;
+      }
+      Array.from(el.attributes).forEach(attr => {
+        const name = attr.name.toLowerCase();
+        const val = (attr.value || '').trim().toLowerCase();
+        if (name.startsWith('on') || name === 'srcdoc') {
+          el.removeAttribute(attr.name);
+        } else if ((name === 'href' || name === 'src' || name === 'xlink:href') && (val.startsWith('javascript:') || val.startsWith('data:') || val.startsWith('vbscript:'))) {
+          el.setAttribute(attr.name, '#');
+        }
+      });
+    });
+    return doc.body.innerHTML;
+  } catch (e) {
+    return escapeHtml(htmlStr);
+  }
+}
+
+function renderSafeMarkdown(text) {
+  if (!text) return '';
+  const rawHtml = window.marked ? marked.parse(String(text)) : escapeHtml(String(text));
+  return sanitizeHtml(rawHtml);
+}
+
 // DOM References
 const elements = {
   // Top bar
@@ -362,13 +408,13 @@ function handleGoogleCredentialResponse(response) {
     }).join(''));
 
     const profile = JSON.parse(jsonPayload);
-    executeGoogleBackendAuth(profile.email, profile.name, profile.picture);
+    executeGoogleBackendAuth(profile.email, profile.name, profile.picture, response.credential);
   } catch (e) {
     console.error("Google decoding error:", e);
   }
 }
 
-async function executeGoogleBackendAuth(email, name = '', picture = '') {
+async function executeGoogleBackendAuth(email, name = '', picture = '', credential = null) {
   try {
     const res = await fetch(`${API_BASE}/api/auth/google`, {
       method: 'POST',
@@ -376,7 +422,8 @@ async function executeGoogleBackendAuth(email, name = '', picture = '') {
       body: JSON.stringify({
         email: email,
         name: name || email.split('@')[0],
-        picture: picture
+        picture: picture,
+        credential: credential
       })
     });
 
@@ -1202,7 +1249,7 @@ function appendChatBubble(role, content) {
     </div>
     <div class="bubble-content">
       <div class="markdown-body">
-        ${window.marked ? marked.parse(content) : content}
+        ${role === 'user' ? escapeHtml(content) : renderSafeMarkdown(content)}
       </div>
     </div>
   `;
@@ -1255,7 +1302,7 @@ function appendAssistantAnswer(data) {
     `;
   }
 
-  const parsedAnswer = window.marked ? marked.parse(data.answer) : data.answer;
+  const parsedAnswer = renderSafeMarkdown(data.answer);
 
   bubble.innerHTML = `
     <div class="avatar">
@@ -1265,7 +1312,7 @@ function appendAssistantAnswer(data) {
       <div class="badge-row">
         <span class="status-badge ${badgeColor}">
           <span class="status-dot high"></span>
-          <span>${badgeText}</span>
+          <span>${escapeHtml(badgeText)}</span>
         </span>
         <span class="status-badge ${confColor}">
           <span>Confidence: ${data.confidence_score || '85'}%</span>
@@ -1684,7 +1731,7 @@ async function renderCompareData(paperId) {
           Comparative Synthesis vs Current SOTA
         </div>
         <div class="markdown-body" style="font-size: 0.85rem; line-height: 1.6;">
-          ${window.marked ? marked.parse(analysis) : analysis}
+          ${renderSafeMarkdown(analysis)}
         </div>
       </div>
     ` : ''}
@@ -1695,10 +1742,10 @@ async function renderCompareData(paperId) {
       ${similar.map(p => `
         <div class="content-card" style="padding: 14px;">
           <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 4px;">
-            <a href="${p.url || '#'}" target="_blank" rel="noopener noreferrer" style="font-weight: 600; font-size: 0.88rem; color: var(--primary); text-decoration: none;">
+            <a href="${escapeHtml(sanitizeUrl(p.url))}" target="_blank" rel="noopener noreferrer" style="font-weight: 600; font-size: 0.88rem; color: var(--primary); text-decoration: none;">
               ${escapeHtml(p.title || 'Published Paper')}
             </a>
-            <span class="status-badge blue" style="font-size: 0.7rem; padding: 2px 6px;">${p.source || 'Scholar'}</span>
+            <span class="status-badge blue" style="font-size: 0.7rem; padding: 2px 6px;">${escapeHtml(p.source || 'Scholar')}</span>
           </div>
           <div style="font-size: 0.8rem; color: var(--text-secondary); line-height: 1.5;">
             ${escapeHtml(p.abstract || p.snippet || 'No abstract available.')}
@@ -1722,7 +1769,7 @@ async function renderExportPreview(paperId) {
     const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/export/markdown`);
     if (res.ok) {
       const md = await res.text();
-      elements.exportPreviewBody.innerHTML = window.marked ? marked.parse(md) : md;
+      elements.exportPreviewBody.innerHTML = renderSafeMarkdown(md);
     } else {
       elements.exportPreviewBody.innerHTML = 'Preview compilation notice: Click Export PDF or Download Markdown to download full document.';
     }

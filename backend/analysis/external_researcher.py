@@ -6,8 +6,12 @@ import urllib.parse
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 
+from ..security.retrieval_guard import retrieval_guard
+from ..security.prompt_injection import prompt_injection_detector
+from ..security.audit_logger import audit_logger
+
 class ExternalResearcher:
-    """Performs resilient, domain-agnostic academic external research with academic filtering."""
+    """Performs resilient, domain-agnostic academic external research with domain allowlisting and sanitization."""
     
     def __init__(self):
         self.external_sources = []
@@ -43,7 +47,15 @@ class ExternalResearcher:
         ]
 
     def is_academically_relevant(self, title: str, snippet: str, url: str, domain: str = "General") -> bool:
-        """Strictly filter out non-academic pop culture, commercial software, and homonyms."""
+        """Strictly filter out non-academic pop culture, commercial software, and disallowed URLs."""
+        if url and not retrieval_guard.validate_external_url(url):
+            audit_logger.log_event(
+                event_type="external_url_blocked",
+                outcome="filtered",
+                severity="low",
+                details={"url": url[:100]},
+            )
+            return False
         combined = (title + " " + snippet + " " + url).lower()
         
         # 1. Immediate rejection on noise words unless proven to be peer-reviewed paper
@@ -103,10 +115,13 @@ class ExternalResearcher:
             res = self.tavily.search(query=query, search_depth="basic", max_results=8)
             results = []
             for r in res.get("results", []):
+                clean_snip = prompt_injection_detector.sanitize_untrusted_content(
+                    r.get("content", "")[:400], source_label="tavily_snippet"
+                ).sanitized_text
                 results.append({
                     "title": r.get("title", "Research Publication"),
                     "url": r.get("url", ""),
-                    "snippet": r.get("content", "")[:400],
+                    "snippet": clean_snip,
                     "source": "tavily"
                 })
             return results
@@ -127,10 +142,13 @@ class ExternalResearcher:
                 ddg_gen = ddgs.text(query, max_results=10)
                 for r in ddg_gen:
                     if r.get("title") and r.get("href"):
+                        clean_snip = prompt_injection_detector.sanitize_untrusted_content(
+                            r.get("body", "")[:400], source_label="ddg_snippet"
+                        ).sanitized_text
                         results.append({
                             "title": r.get("title", "Research Publication"),
                             "url": r.get("href", ""),
-                            "snippet": r.get("body", "")[:400],
+                            "snippet": clean_snip,
                             "source": "duckduckgo"
                         })
             return results

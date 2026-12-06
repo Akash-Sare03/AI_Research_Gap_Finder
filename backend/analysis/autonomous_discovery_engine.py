@@ -10,6 +10,11 @@ from pathlib import Path
 
 from ..core.config import Config
 from ..core.llm import LLMService
+from ..security.agent_permissions import agent_security
+from ..security.audit_logger import audit_logger
+from ..security.output_validator import output_guard
+from ..security.prompt_injection import prompt_injection_detector
+from ..security.security_config import security_config
 
 class AutonomousDiscoveryEngine:
     """
@@ -31,33 +36,85 @@ class AutonomousDiscoveryEngine:
         title: str,
         domain: str,
         text_chunks: List[str],
-        api_key: Optional[str] = None
+        api_key: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Execute the 5-stage Actor-Critic discovery workflow adapted to the paper's scientific domain.
+        Execute the 5-stage Actor-Critic discovery workflow adapted to the paper's scientific domain,
+        protected by least-privilege agent authorization, timeouts, and inter-agent sanitization.
         """
-        sample_context = "\n\n".join(text_chunks[:8])[:10000]
+        raw_context = "\n\n".join(text_chunks[:8])[:10000]
+        clean_ctx = prompt_injection_detector.sanitize_untrusted_content(
+            raw_context, source_label=f"autonomous_discovery:{paper_id}", user_id=user_id
+        ).sanitized_text
+        sample_context = prompt_injection_detector.frame_untrusted_context(clean_ctx, tag="untrusted_document_data")
         start_time = time.time()
+        max_total_timeout = security_config.AGENT_TIMEOUT_SECONDS
+        per_step_timeout = security_config.AGENT_PER_STEP_TIMEOUT_SECONDS
+
+        def _check_budget():
+            if time.time() - start_time > max_total_timeout:
+                raise TimeoutError(f"5-agent pipeline exceeded total timeout of {max_total_timeout}s.")
 
         # Step 1: Concept & Relationship Mapping Agent
-        ontology = self._agent_ontology_mapper(title, domain, sample_context, api_key=api_key)
+        agent_security.authorize_tool_or_operation("ConceptMapper", "extract_ontology", "llm_reasoning", user_id=user_id)
+        ontology = agent_security.run_with_timeout(
+            self._agent_ontology_mapper, title, domain, sample_context, api_key=api_key,
+            timeout_seconds=per_step_timeout, agent_name="ConceptMapper", user_id=user_id,
+        )
+        ontology = agent_security.sanitize_inter_agent_payload(ontology, "ConceptMapper", user_id=user_id)
+        _check_budget()
 
         # Step 2: Breakthrough Hypothesis Actor Agent
-        initial_hypothesis = self._agent_hypothesis_actor(title, domain, ontology, sample_context, api_key=api_key)
+        agent_security.authorize_tool_or_operation("IdeaTheorist", "propose_hypothesis", "llm_reasoning", user_id=user_id)
+        initial_hypothesis = agent_security.run_with_timeout(
+            self._agent_hypothesis_actor, title, domain, ontology, sample_context, api_key=api_key,
+            timeout_seconds=per_step_timeout, agent_name="IdeaTheorist", user_id=user_id,
+        )
+        initial_hypothesis = agent_security.sanitize_inter_agent_payload(initial_hypothesis, "IdeaTheorist", user_id=user_id)
+        _check_budget()
 
         # Step 3: Peer Review & Adversarial Critic Agent
-        critique = self._agent_adversarial_critic(title, domain, initial_hypothesis, sample_context, api_key=api_key)
+        agent_security.authorize_tool_or_operation("PeerReferee", "adversarial_critique", "llm_reasoning", user_id=user_id)
+        critique = agent_security.run_with_timeout(
+            self._agent_adversarial_critic, title, domain, initial_hypothesis, sample_context, api_key=api_key,
+            timeout_seconds=per_step_timeout, agent_name="PeerReferee", user_id=user_id,
+        )
+        critique = agent_security.sanitize_inter_agent_payload(critique, "PeerReferee", user_id=user_id)
+        _check_budget()
 
         # Step 4: Self-Correction & Refinement Loop Agent
-        refined_hypothesis = self._agent_self_correction(title, domain, initial_hypothesis, critique, sample_context, api_key=api_key)
+        agent_security.authorize_tool_or_operation("SelfCorrectionLead", "refine_hypothesis", "llm_reasoning", user_id=user_id)
+        refined_hypothesis = agent_security.run_with_timeout(
+            self._agent_self_correction, title, domain, initial_hypothesis, critique, sample_context, api_key=api_key,
+            timeout_seconds=per_step_timeout, agent_name="SelfCorrectionLead", user_id=user_id,
+        )
+        refined_hypothesis = agent_security.sanitize_inter_agent_payload(refined_hypothesis, "SelfCorrectionLead", user_id=user_id)
+        _check_budget()
 
         # Step 5: Verified Synthesis & Experimental Roadmap Agent
-        final_synthesis = self._agent_synthesizer(title, domain, ontology, refined_hypothesis, critique, sample_context, api_key=api_key)
+        agent_security.authorize_tool_or_operation("BlueprintArchitect", "synthesize_blueprint", "llm_reasoning", user_id=user_id)
+        final_synthesis = agent_security.run_with_timeout(
+            self._agent_synthesizer, title, domain, ontology, refined_hypothesis, critique, sample_context, api_key=api_key,
+            timeout_seconds=per_step_timeout, agent_name="BlueprintArchitect", user_id=user_id,
+        )
+        final_synthesis = agent_security.sanitize_inter_agent_payload(final_synthesis, "BlueprintArchitect", user_id=user_id)
+
+        # Validate domain consistency on final synthesis (prevents PMFBY/non-AI domain drift)
+        synthesis_text = json.dumps(final_synthesis, default=str)
+        if not output_guard.check_domain_consistency(clean_ctx[:4000], synthesis_text, detected_domain=domain):
+            audit_logger.log_event(
+                event_type="autonomous_discovery_domain_drift",
+                outcome="flagged",
+                severity="medium",
+                user_id=user_id,
+                details={"paper_id": paper_id, "domain": domain},
+            )
 
         elapsed = round(time.time() - start_time, 2)
 
         # Compute dynamic verification score (not hardcoded) based on paper length, critique depth, and refinement
-        hash_seed = int(hashlib.md5(f"{paper_id}_{title}".encode()).hexdigest()[:6], 16)
+        hash_seed = int(hashlib.md5(f"{paper_id}_{title}".encode(), usedforsecurity=False).hexdigest()[:6], 16)
         base_score = 88 + (hash_seed % 10)  # Dynamic range: 88% - 97%
         if critique.get("falsification_risk") == "Low":
             base_score = min(98, base_score + 2)
@@ -147,6 +204,8 @@ class AutonomousDiscoveryEngine:
             "title": title,
             "domain": domain,
             "pipeline_time_sec": elapsed,
+            "evidence_tier": "speculative_hypothesis",
+            "is_calibrated_probability": False,
             "flowchart_steps": flowchart_steps,
             "ontology_graph": enriched_graph,
             "dialogue_transcript": transcript,

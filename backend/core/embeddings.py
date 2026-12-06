@@ -29,14 +29,14 @@ class DeterministicEmbedder:
 
             for i, token in enumerate(tokens):
                 # Unigram hashing
-                h1 = int(hashlib.md5(token.encode('utf-8')).hexdigest(), 16) % self.dim
+                h1 = int(hashlib.md5(token.encode('utf-8'), usedforsecurity=False).hexdigest(), 16) % self.dim
                 sign1 = 1.0 if (h1 % 2 == 0) else -1.0
                 vec[h1] += sign1 * 1.0
 
                 # Bigram hashing for phrase context
                 if i < len(tokens) - 1:
                     bigram = f"{token}_{tokens[i+1]}"
-                    h2 = int(hashlib.sha1(bigram.encode('utf-8')).hexdigest(), 16) % self.dim
+                    h2 = int(hashlib.sha1(bigram.encode('utf-8'), usedforsecurity=False).hexdigest(), 16) % self.dim
                     sign2 = 1.0 if (h2 % 2 == 0) else -1.0
                     vec[h2] += sign2 * 1.5
 
