@@ -124,3 +124,79 @@ def test_extracted_upload_enforces_traversal_and_page_limits(monkeypatch):
     assert r_ok.status_code == 200
     assert r_ok.json()["status"] == "success"
     assert called["filename"] == "large_paper.pdf"
+
+
+def test_qa_and_summary_call_real_llm_service_without_signature_error(tmp_path, monkeypatch):
+    """Regression test: ensures ResearchService invokes real LLMService.generate without TypeError fallback."""
+    from types import SimpleNamespace
+    from backend.services.research_service import ResearchService
+
+    svc = ResearchService.__new__(ResearchService)
+    svc.cache_dir = tmp_path
+    svc._paper_analyses = {}
+    svc._simplified_summaries = {}
+    svc._novel_discoveries = {}
+    svc._comparisons = {}
+    svc._qa_caches = {}
+
+    class _FakeNovel:
+        def detect_domain(self, text, title):
+            return "Agricultural Economics & Crop Insurance"
+
+    svc._novel_discovery = _FakeNovel()
+
+    sample_chunks = [
+        {
+            "id": "g_1",
+            "text": "PMFBY crop insurance reduced claim settlement delays to 18 days across Kharif farms [Page 1].",
+            "metadata": {"paper_id": "pmfby_reg", "title": "PMFBY Study", "page_number": 1, "total_pages": 5, "user_id": "guest"},
+        }
+    ]
+
+    class _FakeVS:
+        def get_paper_chunks(self, paper_id, user_id=None, limit=None):
+            return sample_chunks
+
+        def paper_exists_for_other_user(self, paper_id, user_id=None):
+            return False
+
+        def search_with_filter(self, query_embedding, filter_dict, top_k=15, user_id=None):
+            return [{**sample_chunks[0], "distance": 0.1}]
+
+    class _FakeEmb:
+        def embed_text(self, t):
+            return [0.1]
+
+    svc.vectorstore = _FakeVS()
+    svc.embedder = _FakeEmb()
+
+    from backend.core.llm import LLMService
+
+    llm = LLMService(api_key="gsk_fake_test_key_1234567890")
+    summary_json = (
+        '{"what_it_solves":{"plain_summary":"Evaluates PMFBY crop insurance.","problem":"Claim lag.",'
+        '"solution":"Yield index.", "impact":"18 days faster."},'
+        '"limitations":[{"title":"Scope","explanation":"Kharif only.","what_it_means":"Expand to Rabi."}],'
+        '"research_gaps":[{"question":"Smallholder uptake?","priority":"HIGH","why_it_matters":"Coverage."}],'
+        '"novel_discoveries":[{"title":"Satellite trigger","explanation":"Remote sensing.","what_it_enables":"Fast claims."}],'
+        '"suggested_improvements":[{"title":"Remote sensing","what_to_change":"Add Sentinel","why_it_helps":"Speed","how_to_do_it":"API","expected_benefit":"Faster payouts"}]}'
+    )
+
+    class _FakeCompletions:
+        def create(self, messages, model, temperature, max_tokens):
+            user_msg = messages[-1]["content"]
+            content = summary_json if "JSON OUTPUT FORMAT" in user_msg else "Real LLM answer: PMFBY reduced claim delays to 18 days [Page 1]."
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    llm._clients["gsk_fake_test_key_1234567890"] = fake_client
+    svc.llm = llm
+
+    qa_res = svc.answer_question("What did PMFBY achieve?", paper_id="pmfby_reg", api_key="gsk_fake_test_key_1234567890", user_id="guest")
+    assert qa_res["success"] is True
+    assert "Real LLM answer:" in qa_res["answer"]
+    assert "deterministic fallback" not in qa_res["answer"].lower()
+
+    sum_res = svc.get_simplified_summary(paper_id="pmfby_reg", api_key="gsk_fake_test_key_1234567890", user_id="guest")
+    assert sum_res["status"] == "success"
+    assert sum_res["summary"]["what_it_solves"]["plain_summary"] == "Evaluates PMFBY crop insurance."

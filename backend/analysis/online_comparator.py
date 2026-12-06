@@ -14,7 +14,13 @@ class OnlineComparator:
         self.llm = LLMService()
         self.external_researcher = ExternalResearcher()
     
-    def find_similar_research(self, paper_title: str, paper_text: str, domain: str = "General") -> Dict[str, Any]:
+    def find_similar_research(
+        self,
+        paper_title: str,
+        paper_text: str,
+        domain: str = "General",
+        api_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Find similar research papers online and analyze comparative coverage."""
         framed_excerpt = prompt_injection_detector.frame_untrusted_context(
             paper_text[:1400], tag="UNTRUSTED_PAPER_EXCERPT"
@@ -33,7 +39,7 @@ Guidelines:
 - Return ONLY the 3-5 keywords separated by spaces.
 """
         try:
-            raw_keywords = self.llm.generate(topic_prompt, temperature=0.1)
+            raw_keywords = self.llm.generate(topic_prompt, temperature=0.1, api_key=api_key)
             keywords = re.sub(r'[^a-zA-Z0-9\s-]', '', raw_keywords).strip()
             if not keywords or len(keywords.split()) > 8 or len(keywords.split()) < 2:
                 keywords = f"{paper_title} {domain}"
@@ -76,7 +82,7 @@ In 2 concise sentences, state specifically:
 2. How does the author's paper compare in methodology or scope?
 """
             try:
-                contrast_text = self.llm.generate(contrast_prompt, temperature=0.2).strip()
+                contrast_text = self.llm.generate(contrast_prompt, temperature=0.2, api_key=api_key).strip()
             except Exception:
                 contrast_text = f"Explores broader cross-domain dataset validation and complementary baselines in {domain}."
             
@@ -89,7 +95,7 @@ In 2 concise sentences, state specifically:
             })
         
         # 4. Generate overall comparative analysis
-        comparison_analysis = self._generate_comparison(paper_title, similar_papers, domain)
+        comparison_analysis = self._generate_comparison(paper_title, similar_papers, domain, api_key=api_key)
         
         return {
             "keywords": keywords,
@@ -99,7 +105,13 @@ In 2 concise sentences, state specifically:
             "comparison_analysis": comparison_analysis
         }
     
-    def _generate_comparison(self, paper_title: str, similar_papers: List[Dict], domain: str) -> str:
+    def _generate_comparison(
+        self,
+        paper_title: str,
+        similar_papers: List[Dict],
+        domain: str,
+        api_key: Optional[str] = None,
+    ) -> str:
         """Generate comprehensive comparative synthesis."""
         if not similar_papers:
             return f"Comparative literature review conducted for {paper_title} in {domain}."
@@ -127,6 +139,6 @@ Compare the author's paper with the related research inside <UNTRUSTED_RELATED_R
 3. **Synthesis & Opportunities**: Specific research gaps and opportunities at the intersection of both.
 """
         try:
-            return self.llm.generate(prompt, temperature=0.3)
+            return self.llm.generate(prompt, temperature=0.3, api_key=api_key)
         except Exception:
             return f"The author's paper presents focused contributions in {domain}, while broader external literature demonstrates complementary approaches to multi-dataset validation and empirical stress-testing."

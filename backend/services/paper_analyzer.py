@@ -51,7 +51,9 @@ class PaperAnalyzer:
         # 2. Agentic Online Search & Comparison
         print("Executing Academic Online Comparison...")
         if include_external:
-            comparison_res = self.online_comparator.find_similar_research(title, full_text[:2500], domain=domain)
+            comparison_res = self.online_comparator.find_similar_research(
+                title, full_text[:2500], domain=domain, api_key=api_key
+            )
         else:
             comparison_res = {"similar_papers": [], "comparison_analysis": ""}
         similar_papers = comparison_res.get("similar_papers", [])

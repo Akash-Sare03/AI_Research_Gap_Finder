@@ -1,5 +1,6 @@
 # backend/core/llm.py
 
+import os
 import re
 from typing import Any, Dict, Optional
 from langchain_groq import ChatGroq
@@ -36,7 +37,13 @@ class LLMService:
 
     def get_client(self, api_key: Optional[str] = None):
         """Lazy load and cache Groq client per API key."""
-        active_key = (api_key or self.default_api_key or "").strip()
+        active_key = (
+            api_key
+            or self.default_api_key
+            or os.getenv("GROQ_API_KEY", "")
+            or os.getenv("DEVELOPER_GROQ_API_KEY", "")
+            or ""
+        ).strip()
         if not active_key:
             raise ValueError("No Groq API key configured. Please enter your Groq API key in Settings.")
 
@@ -56,14 +63,22 @@ class LLMService:
         temperature: float = 0.2,
         api_key: Optional[str] = None,
         max_tokens: Optional[int] = None,
-        user_scope: str = "system",
+        user_scope: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> str:
         """Generate response from the Transformer model with budget, output cap, and security framing."""
-        active_key = (api_key or self.default_api_key or "").strip()
+        active_key = (
+            api_key
+            or self.default_api_key
+            or os.getenv("GROQ_API_KEY", "")
+            or os.getenv("DEVELOPER_GROQ_API_KEY", "")
+            or ""
+        ).strip()
         if not active_key:
             raise ValueError("No Groq API key available. Please enter your Groq API key to proceed.")
 
-        allowed_budget, _ = rate_limiter.check_and_increment_daily_budget(user_scope)
+        effective_scope = user_scope or user_id or "system"
+        allowed_budget, _ = rate_limiter.check_and_increment_daily_budget(effective_scope)
         if not allowed_budget:
             raise RuntimeError("Daily LLM safety budget exceeded. Please try again tomorrow or increase MAX_DAILY_LLM_BUDGET.")
 

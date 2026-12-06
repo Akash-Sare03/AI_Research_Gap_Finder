@@ -797,12 +797,19 @@ Domain: {detected_domain}
 ## DIRECT SCIENTIFIC & PLAIN-ENGLISH ANSWER:
 """
             answer = ""
+            used_fallback = False
             try:
-                answer = self.llm.generate(answer_prompt, temperature=0.25, api_key=api_key, user_id=user_scope)
+                answer = self.llm.generate(
+                    answer_prompt,
+                    temperature=0.25,
+                    api_key=api_key,
+                    user_scope=user_scope,
+                )
             except Exception as e:
                 print(f"LLM Generation notice in QA: {e}")
 
             if not answer or len(answer.strip()) < 15:
+                used_fallback = True
                 answer = self._synthesize_fallback_qa_answer(safe_question, active_title, paper_chunks, inferred_context)
 
             # Validate citations & output safety (leakage, XSS, citation grounding, domain drift)
@@ -866,8 +873,8 @@ Domain: {detected_domain}
                 guard_warnings.append(f"QAResponseSchema validation notice: {schema_err}")
                 res_payload["security_warnings"] = guard_warnings
 
-            # Save into user-scoped memory & disk Q&A Cache if valid and non-empty
-            if answer and len(answer.strip()) >= 20 and not out_check.leakage_detected:
+            # Save into user-scoped memory & disk Q&A Cache ONLY for genuine LLM responses
+            if answer and len(answer.strip()) >= 20 and not out_check.leakage_detected and not used_fallback:
                 self._qa_caches[mkey][q_hash] = res_payload
                 self._write_disk_cache("qa_cache", pid, self._qa_caches[mkey], user_id=user_scope)
 
@@ -1011,7 +1018,9 @@ Domain: {detected_domain}
         title = metadata.get("title", pid)
 
         domain = self.novel_discovery.detect_domain(full_text, title)
-        comparison_res = self.online_comparator.find_similar_research(title, full_text[:1500], domain=domain)
+        comparison_res = self.online_comparator.find_similar_research(
+            title, full_text[:1500], domain=domain, api_key=api_key
+        )
         similar_papers = comparison_res.get("similar_papers", [])
 
         external_context = ""
@@ -1131,6 +1140,7 @@ Domain: {detected_domain}
             paper_title=paper_title,
             paper_text=sample_text,
             domain=domain,
+            api_key=api_key,
         )
 
         self._comparisons[mkey] = comparison
@@ -1262,14 +1272,19 @@ Detected Domain: {domain}
 }}
 """
         parsed = None
+        llm_ok = False
         try:
-            raw = self.llm.generate(prompt, temperature=0.2, api_key=api_key, user_id=user_scope)
+            raw = self.llm.generate(prompt, temperature=0.2, api_key=api_key, user_scope=user_scope)
             parsed = self._parse_json_simplified_summary(raw)
+            if parsed and not self._is_stale_template_summary(parsed):
+                llm_ok = True
         except Exception as e:
             print(f"LLM JSON generation notice: {e}")
 
-        if not parsed or self._is_stale_template_summary(parsed):
-            parsed = self._derive_simplified_from_deep_analysis(pid, title, full_text, user_id=user_scope)
+        if not llm_ok:
+            parsed = self._derive_simplified_from_deep_analysis(
+                pid, title, full_text, user_id=user_scope, api_key=api_key
+            )
 
         # Validate generated narrative fields for prompt leakage / domain drift
         try:
@@ -1291,9 +1306,10 @@ Detected Domain: {domain}
         except Exception:
             pass
 
-        # Cache in user-scoped memory and on disk
-        self._simplified_summaries[mkey] = parsed
-        self._write_disk_cache("summary", pid, parsed, user_id=user_scope)
+        # Cache in user-scoped memory and on disk only if synthesized successfully
+        if llm_ok:
+            self._simplified_summaries[mkey] = parsed
+            self._write_disk_cache("summary", pid, parsed, user_id=user_scope)
 
         return {
             "status": "success",
@@ -1345,7 +1361,13 @@ Detected Domain: {domain}
         t = re.sub(r'\s+', ' ', t).strip()
         return t
 
-    def _extract_clean_summary_narrative(self, title: str, full_text: str) -> Dict[str, Any]:
+    def _extract_clean_summary_narrative(
+        self,
+        title: str,
+        full_text: str,
+        api_key: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Generate clean non-technical narrative for Section 1 without metadata noise."""
         clean_excerpt = self._clean_academic_text(full_text[:6000])
         try:
@@ -1366,7 +1388,9 @@ PROBLEM: <1 simple sentence stating the core problem>
 SOLUTION: <1 simple sentence explaining the authors' system or method>
 IMPACT: <1 simple sentence stating the results, findings, or performance gain>"""
             
-            raw = self.llm.generate(prompt, temperature=0.2).strip()
+            raw = self.llm.generate(
+                prompt, temperature=0.2, api_key=api_key, user_scope=self._normalize_scope(user_id)
+            ).strip()
             lines = raw.split('\n')
             p_sum = ""
             prob = ""
@@ -1410,9 +1434,10 @@ IMPACT: <1 simple sentence stating the results, findings, or performance gain>""
         title: str,
         full_text: str,
         user_id: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Derive rich, 100% paper-specific simplified summary directly from deep analysis."""
-        analysis_res = self.get_paper_analysis(paper_id, user_id=user_id)
+        analysis_res = self.get_paper_analysis(paper_id, api_key=api_key, user_id=user_id)
         analysis = analysis_res.get("analysis", {}) if analysis_res.get("status") == "success" else {}
 
         explicit = analysis.get("explicit_limitations", [])
@@ -1421,7 +1446,7 @@ IMPACT: <1 simple sentence stating the results, findings, or performance gain>""
         improvements = analysis.get("suggested_improvements", [])
 
         # 1. What It Solves (Clean Narrative via LLM without author/code noise)
-        what_solves = self._extract_clean_summary_narrative(title, full_text)
+        what_solves = self._extract_clean_summary_narrative(title, full_text, api_key=api_key, user_id=user_id)
 
         # 2. Limitations
         simple_limitations = []
@@ -1456,7 +1481,7 @@ IMPACT: <1 simple sentence stating the results, findings, or performance gain>""
         # 4. Novel Discoveries
         simple_discoveries = []
         try:
-            novel_res = self.get_novel_discovery(paper_id, user_id=user_id)
+            novel_res = self.get_novel_discovery(paper_id, api_key=api_key, user_id=user_id)
             if novel_res.get("status") == "success":
                 all_disc = novel_res.get("discovery", {}).get("all_discoveries", [])
                 for d in all_disc[:2]:
