@@ -1079,7 +1079,11 @@ Domain: {detected_domain}
 
         if not force_reload:
             disk_res = self._read_disk_cache("agent_discovery", pid, user_id=user_scope)
-            if disk_res and disk_res.get("status") == "success":
+            if (
+                disk_res
+                and disk_res.get("status") == "success"
+                and disk_res.get("engine_version") == self.autonomous_discovery_engine.ENGINE_VERSION
+            ):
                 return disk_res
 
         metadata = owned_chunks[0].get("metadata", {}) if owned_chunks else {}

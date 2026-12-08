@@ -2317,6 +2317,20 @@ function openAgentReasoningModal(stepKey, data) {
         <div class="reasoning-quote-block">${escapeHtml(ontology.core_axiom || "By coordinating specialized scientific agents, complex mechanisms can be modeled accurately.")}</div>
       </div>
 
+      ${(ontology.already_solved_in_paper && ontology.already_solved_in_paper.length) ? `
+        <div class="reasoning-section-box" style="background: #fef2f2; border-color: #fecaca;">
+          <div class="reasoning-section-title" style="color: #991b1b;"><i class="fa-solid fa-ban"></i> Already Solved in Paper (Taboo for Discovery Agents):</div>
+          <ul class="reasoning-list">${ontology.already_solved_in_paper.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+        </div>
+      ` : ''}
+
+      ${(ontology.implicit_assumptions && ontology.implicit_assumptions.length) ? `
+        <div class="reasoning-section-box" style="background: #fffbeb; border-color: #fde68a;">
+          <div class="reasoning-section-title" style="color: #92400e;"><i class="fa-solid fa-eye-slash"></i> Hidden Implicit Assumptions & Blind Spots:</div>
+          <ul class="reasoning-list">${ontology.implicit_assumptions.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>
+        </div>
+      ` : ''}
+
       ${edges.length > 0 ? `
         <div class="reasoning-section-box">
           <div class="reasoning-section-title"><i class="fa-solid fa-diagram-project" style="color: #8B5CF6;"></i> Extracted Relational Linkages:</div>
@@ -2329,30 +2343,53 @@ function openAgentReasoningModal(stepKey, data) {
     iconBadge.className = 'reasoning-modal-icon-badge theorist';
     iconBadge.innerHTML = '<i class="fa-solid fa-lightbulb"></i>';
     titleElem.textContent = 'Idea Theorist Reasoning';
-    subElem.textContent = 'Role: Generates radical new breakthrough idea from paper gaps';
+    subElem.textContent = 'Role: Synthesizes orthogonal permutations beyond paper scope';
+
+    const perms = Array.isArray(hypothesis.candidate_permutations) ? hypothesis.candidate_permutations : [];
+    const permsHtml = perms.map((p, idx) => `
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; margin-bottom: 6px;">
+        <div style="font-size: 0.8rem; font-weight: 700; color: #0f172a;">#${idx + 1}: ${escapeHtml(p.name || 'Candidate')} <span style="font-weight: 500; color: #6366f1;">(Novelty ${escapeHtml(String(p.novelty_score || '?'))}/10 · Logic ${escapeHtml(String(p.logic_score || '?'))}/10)</span></div>
+        <div style="font-size: 0.76rem; color: #475569; margin-top: 2px;"><strong>Permutation:</strong> ${escapeHtml(p.combination || '')}</div>
+        <div style="font-size: 0.77rem; color: #334155; margin-top: 2px;">${escapeHtml(p.mechanism_sketch || '')}</div>
+      </div>
+    `).join('');
 
     bodyElem.innerHTML = `
       <div class="reasoning-section-box">
-        <div class="reasoning-section-title"><i class="fa-solid fa-sparkles" style="color: #EF4444;"></i> Proposed Breakthrough Hypothesis:</div>
+        <div class="reasoning-section-title"><i class="fa-solid fa-sparkles" style="color: #EF4444;"></i> Selected Breakthrough Hypothesis:</div>
         <div style="font-size: 0.95rem; font-weight: 700; color: #991b1b; margin-bottom: 6px;">
           "${escapeHtml(hypothesis.hypothesis_name || discovery.discovery_name || 'Novel Scientific Hypothesis')}"
         </div>
         <div style="font-size: 0.82rem; color: #475569; line-height: 1.5;">
-          ${escapeHtml(hypothesis.core_concept || 'Formulates a structural paradigm shift addressing the core gap discovered in the paper.')}
+          ${escapeHtml(hypothesis.core_concept || 'Formulates a structural paradigm shift addressing hidden assumptions outside the paper.')}
         </div>
       </div>
 
+      ${hypothesis.why_unseen_in_paper_or_single_llm ? `
+        <div class="reasoning-section-box" style="background: #f0fdf4; border-color: #bbf7d0;">
+          <div class="reasoning-section-title" style="color: #166534;"><i class="fa-solid fa-compass-drafting"></i> Why Authors & Standard Single-Pass LLMs Miss This:</div>
+          <div style="font-size: 0.82rem; color: #14532d; line-height: 1.5;">${escapeHtml(hypothesis.why_unseen_in_paper_or_single_llm)}</div>
+        </div>
+      ` : ''}
+
       <div class="reasoning-section-box">
-        <div class="reasoning-section-title"><i class="fa-solid fa-brain" style="color: #EF4444;"></i> Theoretical Foundation & Mechanism:</div>
+        <div class="reasoning-section-title"><i class="fa-solid fa-brain" style="color: #EF4444;"></i> Combinatorial Derivation & Mechanism:</div>
         <div style="font-size: 0.82rem; color: #334155; line-height: 1.55; white-space: pre-line;">
-          ${escapeHtml(hypothesis.theoretical_foundation || hypothesis.mathematical_formulation || 'Mathematical and conceptual formulation linking extracted ontology to breakthrough execution.')}
+          ${escapeHtml(hypothesis.theoretical_foundation || hypothesis.mathematical_formulation || 'Conceptual derivation linking untouched assumptions to orthogonal domain mechanisms.')}
         </div>
       </div>
+
+      ${perms.length > 0 ? `
+        <div class="reasoning-section-box">
+          <div class="reasoning-section-title"><i class="fa-solid fa-cubes-stacked" style="color: #6366f1;"></i> Permutations & Combinations Evaluated (${perms.length}):</div>
+          ${permsHtml}
+        </div>
+      ` : ''}
 
       <div class="reasoning-section-box">
         <div class="reasoning-section-title"><i class="fa-solid fa-chart-line-up" style="color: #EF4444;"></i> Expected Performance & Capability Gain:</div>
         <div style="font-size: 0.82rem; color: #334155; line-height: 1.5;">
-          ${escapeHtml(hypothesis.expected_gain || 'Overcomes traditional latency, grounding, and verification bottlenecks.')}
+          ${escapeHtml(hypothesis.expected_gain || 'Opens a high-leverage research direction beyond the original study.')}
         </div>
       </div>
     `;
@@ -2360,10 +2397,17 @@ function openAgentReasoningModal(stepKey, data) {
   } else if (stepKey === 'referee') {
     iconBadge.className = 'reasoning-modal-icon-badge referee';
     iconBadge.innerHTML = '<i class="fa-solid fa-scale-balanced"></i>';
-    titleElem.textContent = 'Peer Referee Challenge & Critique';
-    subElem.textContent = 'Role: Adversarial review & stress-testing for limitations';
+    titleElem.textContent = 'Peer Referee Novelty & Logic Audit';
+    subElem.textContent = 'Role: Anti-overlap audit & first-principles falsifiability testing';
 
     bodyElem.innerHTML = `
+      ${critique.novelty_verdict ? `
+        <div class="reasoning-section-box">
+          <div class="reasoning-section-title"><i class="fa-solid fa-magnifying-glass-chart" style="color: #0ea5e9;"></i> Novelty & Anti-Overlap Verdict: <strong>${escapeHtml(critique.novelty_verdict)}</strong> (${escapeHtml(critique.logical_soundness || 'Audited')})</div>
+          <div style="font-size: 0.82rem; color: #334155; line-height: 1.5;">${escapeHtml(critique.overlap_evidence || '')}</div>
+        </div>
+      ` : ''}
+
       <div class="reasoning-section-box">
         <div class="reasoning-section-title"><i class="fa-solid fa-triangle-exclamation" style="color: #F59E0B;"></i> Primary Peer Challenge:</div>
         <div class="reasoning-danger-block">
@@ -2562,6 +2606,16 @@ function renderTestingLabBlueprint(discovery) {
 
   container.innerHTML = `
     <!-- Domain-Specific Mechanism Box -->
+    ${discovery.what_paper_missed ? `
+      <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px;">
+        <div style="font-size: 0.78rem; font-weight: 700; color: #166534; margin-bottom: 4px;">
+          <i class="fa-solid fa-compass-drafting" style="margin-right: 4px;"></i> What This Paper Missed (New Combinatorial Angle):
+        </div>
+        <div style="font-size: 0.8rem; color: #14532d; line-height: 1.5;">${escapeHtml(discovery.what_paper_missed)}</div>
+        ${discovery.combinatorial_lineage ? `<div style="font-size: 0.74rem; color: #15803d; margin-top: 4px; font-weight: 600;">Synthesis Formula: ${escapeHtml(discovery.combinatorial_lineage)}</div>` : ''}
+      </div>
+    ` : ''}
+
     ${mechContent ? `
       <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px;">
         <div style="font-size: 0.78rem; font-weight: 700; color: var(--text-primary); margin-bottom: 4px;">
