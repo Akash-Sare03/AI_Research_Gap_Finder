@@ -8,7 +8,7 @@ import json
 import traceback
 from typing import List, Optional, Dict, Any
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Response, Depends, Request, status
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Response, Depends, Request, Header, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
@@ -19,6 +19,7 @@ from ..core.auth import (
     user_store,
     create_session_token,
     decode_session_token,
+    get_session_token_metadata,
     validate_groq_api_key,
     mask_api_key,
     get_current_user,
@@ -209,6 +210,14 @@ class ExtractedPdfUploadRequest(BaseModel):
     file_hash: Optional[str] = None
     pages: List[ExtractedPageItem]
 
+
+class SessionKeepaliveRequest(BaseModel):
+    paper_ids: List[str] = []
+
+
+class ChatHistorySyncRequest(BaseModel):
+    messages: List[Dict[str, Any]] = []
+
 # -----------------------------------------------------------------------------
 # Real Authentication & Google OAuth Endpoints
 # -----------------------------------------------------------------------------
@@ -288,24 +297,72 @@ def google_auth(req: GoogleAuthRequest, request: Request):
     }
 
 @app.get("/api/auth/me")
-def get_auth_me(user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    """Get authenticated user profile and API key status."""
+def get_auth_me(
+    authorization: Optional[str] = Header(None),
+    user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    """Get authenticated user profile, API key status, Google client ID, and session/container timeouts."""
     has_dev_key = bool(
         Config.GROQ_API_KEY
         or os.getenv("GROQ_API_KEY", "").strip()
         or os.getenv("DEVELOPER_GROQ_API_KEY", "").strip()
     )
+    token_meta = None
+    if authorization:
+        raw_tok = authorization.replace("Bearer ", "").strip() if "Bearer " in authorization else authorization.strip()
+        token_meta = get_session_token_metadata(raw_tok)
+
+    session_info = {
+        "google_client_id": security_config.GOOGLE_CLIENT_ID,
+        "is_serverless": Config.IS_SERVERLESS,
+        "workspace_idle_ttl_seconds": Config.CONTAINER_IDLE_TTL_SECONDS,
+        "request_timeout_seconds": Config.REQUEST_TIMEOUT_SECONDS,
+        "session_remaining_seconds": token_meta["remaining_seconds"] if (user and token_meta) else None,
+        "session_expires_at": token_meta["exp"] if (user and token_meta) else None,
+    }
     if not user:
         return {
             "authenticated": False,
             "user": None,
             "system_has_fallback_key": has_dev_key,
+            **session_info,
         }
 
     return {
         "authenticated": True,
         "user": user,
         "system_has_fallback_key": has_dev_key,
+        **session_info,
+    }
+
+
+@app.post("/api/session/keepalive")
+def session_keepalive(
+    req: Optional[SessionKeepaliveRequest] = None,
+    authorization: Optional[str] = Header(None),
+    user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    """Refresh container warm idle window and verify which workspace paper IDs remain indexed."""
+    user_scope = user["email"] if user else "guest"
+    token_meta = None
+    if authorization and user:
+        raw_tok = authorization.replace("Bearer ", "").strip() if "Bearer " in authorization else authorization.strip()
+        token_meta = get_session_token_metadata(raw_tok)
+
+    current_papers = research_service.get_all_papers(user_id=user_scope)
+    active_ids = {p.get("paper_id") for p in current_papers if p.get("paper_id")}
+    requested_ids = list(req.paper_ids) if (req and req.paper_ids) else []
+    missing_ids = [pid for pid in requested_ids if pid not in active_ids]
+
+    return {
+        "status": "warm",
+        "authenticated": bool(user),
+        "is_serverless": Config.IS_SERVERLESS,
+        "workspace_idle_ttl_seconds": Config.CONTAINER_IDLE_TTL_SECONDS,
+        "request_timeout_seconds": Config.REQUEST_TIMEOUT_SECONDS,
+        "session_remaining_seconds": token_meta["remaining_seconds"] if token_meta else None,
+        "active_paper_ids": sorted(active_ids),
+        "missing_paper_ids": missing_ids,
     }
 
 
@@ -561,6 +618,26 @@ def delete_paper(
     if not success:
         raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' could not be deleted.")
     return {"status": "success", "message": f"Paper '{paper_id}' deleted successfully."}
+
+
+@app.get("/api/papers/{paper_id}/chat-history")
+def get_paper_chat_history(
+    paper_id: str,
+    user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    """Retrieve ordered per-paper chat history (persisted for authenticated users; empty for guests)."""
+    user_id = user["email"] if user else "guest"
+    return research_service.get_paper_chat_history(paper_id, user_id=user_id)
+
+
+@app.post("/api/papers/{paper_id}/chat-history/sync")
+def sync_paper_chat_history(
+    paper_id: str,
+    req: ChatHistorySyncRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Restore ordered per-paper chat history for an authenticated user after workspace rehydration."""
+    return research_service.sync_paper_chat_history(paper_id, req.messages, user_id=user["email"])
 
 # -----------------------------------------------------------------------------
 # Research RAG, Analysis & Novel Discovery Endpoints (With User Scoped Keys)

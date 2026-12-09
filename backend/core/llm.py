@@ -51,7 +51,10 @@ class LLMService:
             try:
                 from groq import Groq
 
-                self._clients[active_key] = Groq(api_key=active_key, timeout=25.0)
+                self._clients[active_key] = Groq(
+                    api_key=active_key,
+                    timeout=security_config.LLM_TIMEOUT_SECONDS,
+                )
             except Exception as e:
                 raise Exception(f"Failed to initialize Groq client: {_sanitize_llm_error(e, active_key)}")
 
@@ -130,6 +133,7 @@ class LLMService:
                 model_name="qwen/qwen3.8-27b",
                 temperature=temperature,
                 max_tokens=effective_max_tokens,
+                timeout=security_config.LLM_TIMEOUT_SECONDS,
             )
             messages = [
                 SystemMessage(content=system_instruction),

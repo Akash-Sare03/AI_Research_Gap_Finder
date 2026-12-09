@@ -21,7 +21,7 @@
   <!-- Marked for Markdown Parsing -->
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   
-  <link rel="stylesheet" href="/style.css?v=6.0">
+  <link rel="stylesheet" href="/style.css?v=7.0">
 </head>
 <body>
 
@@ -49,8 +49,12 @@
       <span id="activePaperLabel" class="active-paper-name">No paper selected</span>
     </div>
 
-    <!-- Top Right Nav User & Key Pill -->
+    <!-- Top Right Nav Session Timer, User & Key Pill -->
     <div class="nav-right-actions">
+      <button id="sessionTimerBadge" class="session-timer-badge" title="Active workspace & session timer. Click to keep session warm.">
+        <i class="fa-regular fa-clock" style="font-size: 11px;"></i>
+        <span id="sessionTimerText">Session: Active</span>
+      </button>
       <button id="userProfileBtn" class="user-nav-btn" title="User Account & API Key Settings">
         <i class="fa-solid fa-circle-user" style="font-size: 16px; color: var(--primary);"></i>
         <span id="userEmailNav" class="user-nav-email">Sign In / Register</span>
@@ -670,9 +674,15 @@
         <button type="button" id="tabRegisterBtn" class="auth-nav-tab">Create Account</button>
       </div>
 
+      <div id="googleAuthSetupNotice" class="auth-info-banner" style="display: none;">
+        <i class="fa-solid fa-circle-info" style="margin-top: 2px; flex-shrink: 0;"></i>
+        <span id="googleAuthNoticeText">One-click Google Sign-In requires GOOGLE_CLIENT_ID on the server. Use your Gmail/email & password below to access your persistent workspace.</span>
+      </div>
+
       <!-- 1. Sign In Tab Content -->
       <div id="signInFormSection">
-        <!-- Google Sign In Button -->
+        <!-- Real Google Sign In Button Container (GIS replaces/mounts cleanly when configured) -->
+        <div id="googleSignInGisWrap" style="margin-bottom: 12px; display: none;"></div>
         <button type="button" id="googleSignInBtn" class="btn btn-google btn-block" style="margin-bottom: 16px;">
           <svg width="18" height="18" viewBox="0 0 24 24">
             <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
@@ -710,6 +720,7 @@
 
       <!-- 2. Create Account Tab Content -->
       <div id="registerFormSection" style="display: none;">
+        <div id="googleSignUpGisWrap" style="margin-bottom: 12px; display: none;"></div>
         <button type="button" id="googleSignUpBtn" class="btn btn-google btn-block" style="margin-bottom: 16px;">
           <svg width="18" height="18" viewBox="0 0 24 24">
             <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
@@ -841,7 +852,7 @@
         </div>
         <div class="settings-row">
           <span class="settings-label">Session Duration:</span>
-          <span class="settings-val">7 Days Persistent</span>
+          <span id="settingsSessionDuration" class="settings-val">7 Days Persistent</span>
         </div>
       </div>
 
@@ -940,6 +951,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=6.0"></script>
+  <script src="/app.js?v=7.0"></script>
 </body>
 </html>

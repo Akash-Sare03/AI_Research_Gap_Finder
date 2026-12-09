@@ -398,8 +398,8 @@ def create_session_token(email: str, expires_days: int = 7) -> str:
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
-def decode_session_token(token: str) -> Optional[str]:
-    """Validate and decode session token, returning the user email if valid."""
+def get_session_token_metadata(token: str) -> Optional[Dict[str, Any]]:
+    """Validate session token and return email plus issued/expiry timestamps and remaining seconds."""
     if not token or not isinstance(token, str):
         return None
 
@@ -421,13 +421,28 @@ def decode_session_token(token: str) -> Optional[str]:
             return None
 
         payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
-        exp = payload.get("exp", 0)
-        if time.time() > exp:
+        now = int(time.time())
+        exp = int(payload.get("exp", 0) or 0)
+        if now > exp:
             return None
 
-        return payload.get("email") or payload.get("sub")
+        email = payload.get("email") or payload.get("sub")
+        if not email:
+            return None
+        return {
+            "email": email,
+            "iat": int(payload.get("iat", now) or now),
+            "exp": exp,
+            "remaining_seconds": max(0, exp - now),
+        }
     except Exception:
         return None
+
+
+def decode_session_token(token: str) -> Optional[str]:
+    """Validate and decode session token, returning the user email if valid."""
+    meta = get_session_token_metadata(token)
+    return meta["email"] if meta else None
 
 
 def validate_groq_api_key(api_key: str) -> Dict[str, Any]:

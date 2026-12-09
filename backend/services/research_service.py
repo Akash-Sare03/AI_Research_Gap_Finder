@@ -5,8 +5,9 @@ import os
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..document.processor import DocumentProcessor
 from ..vectorstore.chroma_store import ChromaStore
@@ -81,6 +82,7 @@ class ResearchService:
         self._novel_discoveries: Dict[str, Dict[str, Any]] = {}
         self._comparisons: Dict[str, Dict[str, Any]] = {}
         self._qa_caches: Dict[str, Dict[str, Any]] = {}
+        self._chat_histories: Dict[str, List[Dict[str, Any]]] = {}
         
         # Lazy modules
         self._analyzer = None
@@ -208,6 +210,9 @@ class ResearchService:
         self._novel_discoveries.pop(mkey, None)
         self._comparisons.pop(mkey, None)
         self._qa_caches.pop(mkey, None)
+        chat_histories = getattr(self, "_chat_histories", None)
+        if chat_histories is not None:
+            chat_histories.pop(mkey, None)
         # Also clear unscoped key if guest
         if self._normalize_scope(user_id) == "guest":
             self._paper_analyses.pop(paper_id, None)
@@ -215,8 +220,10 @@ class ResearchService:
             self._novel_discoveries.pop(paper_id, None)
             self._comparisons.pop(paper_id, None)
             self._qa_caches.pop(paper_id, None)
+            if chat_histories is not None:
+                chat_histories.pop(paper_id, None)
 
-        for c_type in ["analysis", "summary", "discovery", "comparison", "qa_cache", "agent_discovery"]:
+        for c_type in ["analysis", "summary", "discovery", "comparison", "qa_cache", "agent_discovery", "chat_history"]:
             p = self._get_cache_path(c_type, paper_id, user_id=user_id)
             if p.exists():
                 try:
@@ -557,6 +564,7 @@ class ResearchService:
                 cached_res = dict(self._qa_caches[mkey][q_hash])
                 if cached_res.get("answer") and len(cached_res["answer"].strip()) >= 15:
                     cached_res["is_cached"] = True
+                    self._record_chat_turn(pid, safe_question, cached_res, user_id=user_scope)
                     return cached_res
                 else:
                     del self._qa_caches[mkey][q_hash]
@@ -877,6 +885,9 @@ Domain: {detected_domain}
             if answer and len(answer.strip()) >= 20 and not out_check.leakage_detected and not used_fallback:
                 self._qa_caches[mkey][q_hash] = res_payload
                 self._write_disk_cache("qa_cache", pid, self._qa_caches[mkey], user_id=user_scope)
+
+            if not out_check.leakage_detected:
+                self._record_chat_turn(pid, safe_question, res_payload, user_id=user_scope)
 
             return res_payload
 
@@ -1693,6 +1704,147 @@ IMPACT: <1 simple sentence stating the results, findings, or performance gain>""
         agent.vectorstore = self.vectorstore
         agent.embedder = self.embedder
         return agent.run(q_check.sanitized_text, user_id=user_scope, api_key=api_key)
+
+    def _load_chat_history_list(self, paper_id: str, user_scope: str) -> List[Dict[str, Any]]:
+        if user_scope == "guest" or paper_id in ("all", "global"):
+            return []
+        if not hasattr(self, "_chat_histories"):
+            self._chat_histories = {}
+        mkey = self._mem_cache_key(paper_id, user_id=user_scope)
+        if mkey not in self._chat_histories:
+            disk_data = self._read_disk_cache("chat_history", paper_id, user_id=user_scope)
+            if isinstance(disk_data, dict) and isinstance(disk_data.get("messages"), list):
+                self._chat_histories[mkey] = list(disk_data["messages"])
+            else:
+                self._chat_histories[mkey] = []
+        return self._chat_histories[mkey]
+
+    def _record_chat_turn(
+        self,
+        paper_id: str,
+        question: str,
+        qa_payload: Dict[str, Any],
+        user_id: Optional[str] = None,
+    ) -> None:
+        """Persist ordered Q&A conversation turn ONLY for authenticated users (never guest mode)."""
+        user_scope = self._normalize_scope(user_id)
+        if user_scope == "guest" or not paper_id or paper_id in ("all", "global"):
+            return
+        answer_text = str(qa_payload.get("answer") or "").strip()
+        if not answer_text:
+            return
+
+        mkey = self._mem_cache_key(paper_id, user_id=user_scope)
+        history = self._load_chat_history_list(paper_id, user_scope)
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if history and (history[-1].get("question", "").strip().lower() == question.strip().lower()):
+            # Update latest answer cleanly rather than duplicating immediately repeated click
+            history[-1]["answer"] = answer_text
+            history[-1]["timestamp"] = now_iso
+        else:
+            turn = {
+                "id": hashlib.sha256(f"{paper_id}:{len(history)}:{question}:{time.time()}".encode("utf-8")).hexdigest()[:16],
+                "question": question,
+                "answer": answer_text,
+                "sources": (qa_payload.get("sources") or [])[:8],
+                "source_layer": qa_payload.get("source_layer", "explicit"),
+                "layer_label": qa_payload.get("layer_label", "Layer 1: Explicitly Grounded in Paper"),
+                "inferred_from": qa_payload.get("inferred_from", []),
+                "external_used": bool(qa_payload.get("external_used", False)),
+                "external_sources": (qa_payload.get("external_sources") or [])[:5],
+                "confidence": qa_payload.get("confidence", "medium"),
+                "confidence_msg": qa_payload.get("confidence_msg", ""),
+                "confidence_score": qa_payload.get("confidence_score", 0.0),
+                "citation_grounded": bool(qa_payload.get("citation_grounded", True)),
+                "security_warnings": (qa_payload.get("security_warnings") or [])[:5],
+                "is_cached": bool(qa_payload.get("is_cached", False)),
+                "timestamp": now_iso,
+            }
+            history.append(turn)
+            if len(history) > 100:
+                history[:] = history[-100:]
+
+        self._chat_histories[mkey] = history
+        self._write_disk_cache("chat_history", paper_id, {"paper_id": paper_id, "messages": history}, user_id=user_scope)
+
+    def get_paper_chat_history(self, paper_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return ordered Q&A history for an authenticated user's paper; always empty ephemeral for guests."""
+        user_scope = self._normalize_scope(user_id)
+        pid = input_guard.validate_identifier(paper_id, name="paper_id")
+        if self.vectorstore.paper_exists_for_other_user(pid, user_id=user_scope):
+            audit_logger.log_event(
+                event_type="cross_user_access_attempt",
+                outcome="blocked",
+                severity="high",
+                user_id=user_scope,
+                details={"target_resource": f"chat_history:{pid}"},
+            )
+            raise PermissionError(f"Access denied: paper '{pid}' belongs to another workspace.")
+
+        if user_scope == "guest":
+            return {
+                "status": "success",
+                "paper_id": pid,
+                "messages": [],
+                "persistence": "ephemeral_guest",
+            }
+
+        history = self._load_chat_history_list(pid, user_scope)
+        return {
+            "status": "success",
+            "paper_id": pid,
+            "messages": list(history),
+            "persistence": "authenticated",
+        }
+
+    def sync_paper_chat_history(
+        self,
+        paper_id: str,
+        messages: List[Dict[str, Any]],
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Restore ordered Q&A chat history for an authenticated user (e.g., after serverless /tmp recycle)."""
+        user_scope = self._normalize_scope(user_id)
+        if user_scope == "guest":
+            raise PermissionError("Guest mode does not retain persistent chat history.")
+        pid = input_guard.validate_identifier(paper_id, name="paper_id")
+        if self.vectorstore.paper_exists_for_other_user(pid, user_id=user_scope):
+            raise PermissionError(f"Access denied: paper '{pid}' belongs to another workspace.")
+
+        existing = self._load_chat_history_list(pid, user_scope)
+        if existing:
+            return {"status": "success", "paper_id": pid, "restored": len(existing), "messages": list(existing)}
+
+        cleaned: List[Dict[str, Any]] = []
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        for idx, msg in enumerate((messages or [])[:100]):
+            q_txt = str(msg.get("question") or "").strip()[:security_config.MAX_INPUT_CHARS]
+            a_txt = str(msg.get("answer") or "").strip()[:24000]
+            if not q_txt or not a_txt:
+                continue
+            cleaned.append({
+                "id": str(msg.get("id") or f"sync_{idx}")[:32],
+                "question": q_txt,
+                "answer": a_txt,
+                "sources": (msg.get("sources") or [])[:8],
+                "source_layer": str(msg.get("source_layer") or "explicit")[:32],
+                "layer_label": str(msg.get("layer_label") or "Layer 1: Explicitly Grounded in Paper")[:96],
+                "inferred_from": msg.get("inferred_from") or [],
+                "external_used": bool(msg.get("external_used", False)),
+                "external_sources": (msg.get("external_sources") or [])[:5],
+                "confidence": str(msg.get("confidence") or "medium")[:16],
+                "confidence_msg": str(msg.get("confidence_msg") or "")[:160],
+                "confidence_score": float(msg.get("confidence_score") or 0.0),
+                "citation_grounded": bool(msg.get("citation_grounded", True)),
+                "security_warnings": (msg.get("security_warnings") or [])[:5],
+                "is_cached": bool(msg.get("is_cached", False)),
+                "timestamp": str(msg.get("timestamp") or now_iso)[:40],
+            })
+
+        mkey = self._mem_cache_key(pid, user_id=user_scope)
+        self._chat_histories[mkey] = cleaned
+        self._write_disk_cache("chat_history", pid, {"paper_id": pid, "messages": cleaned}, user_id=user_scope)
+        return {"status": "success", "paper_id": pid, "restored": len(cleaned), "messages": cleaned}
 
     def get_all_papers(self, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """List all indexed papers with metadata scoped to active user."""

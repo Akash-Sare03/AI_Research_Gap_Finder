@@ -200,3 +200,104 @@ def test_qa_and_summary_call_real_llm_service_without_signature_error(tmp_path, 
     sum_res = svc.get_simplified_summary(paper_id="pmfby_reg", api_key="gsk_fake_test_key_1234567890", user_id="guest")
     assert sum_res["status"] == "success"
     assert sum_res["summary"]["what_it_solves"]["plain_summary"] == "Evaluates PMFBY crop insurance."
+
+
+def test_auth_me_and_keepalive_expose_session_telemetry(monkeypatch):
+    from backend.core import auth as auth_mod
+
+    monkeypatch.setattr(
+        auth_mod.user_store,
+        "get_user",
+        lambda email: {"email": email, "name": "Alice", "has_api_key": False} if email == "alice@example.com" else None,
+    )
+
+    guest_me = client.get("/api/auth/me")
+    assert guest_me.status_code == 200
+    g_body = guest_me.json()
+    assert g_body["authenticated"] is False
+    assert "google_client_id" in g_body
+    assert "workspace_idle_ttl_seconds" in g_body
+    assert g_body["session_remaining_seconds"] is None
+
+    alice_token = create_session_token("alice@example.com")
+    auth_me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {alice_token}"})
+    assert auth_me.status_code == 200
+    a_body = auth_me.json()
+    assert a_body["authenticated"] is True
+    assert a_body["session_remaining_seconds"] > 0
+
+    keepalive = client.post(
+        "/api/session/keepalive",
+        json={"paper_ids": ["nonexistent_paper_xyz"]},
+        headers={"Authorization": f"Bearer {alice_token}"},
+    )
+    assert keepalive.status_code == 200
+    k_body = keepalive.json()
+    assert k_body["status"] == "warm"
+    assert "nonexistent_paper_xyz" in k_body["missing_paper_ids"]
+
+
+def test_per_paper_chat_history_persists_for_auth_only_and_denies_cross_user(monkeypatch, tmp_path):
+    from backend.core import auth as auth_mod
+    from backend.services.research_service import ResearchService
+
+    svc = ResearchService()
+    svc.cache_dir = tmp_path / "cache"
+    svc.cache_dir.mkdir(parents=True, exist_ok=True)
+    svc.vectorstore.paper_exists_for_other_user = lambda pid, user_id=None: (
+        pid == "bobs_secret" and (user_id or "guest") != "bob@example.com"
+    )
+
+    # Guest mode NEVER persists chat history
+    svc._record_chat_turn(
+        "guest_demo_paper",
+        "What is the contribution?",
+        {"answer": "Transient guest demo answer [Page 1]."},
+        user_id="guest",
+    )
+    guest_hist = svc.get_paper_chat_history("guest_demo_paper", user_id="guest")
+    assert guest_hist["persistence"] == "ephemeral_guest"
+    assert guest_hist["messages"] == []
+
+    # Authenticated user persists ordered per-paper turns
+    svc._record_chat_turn(
+        "alice_paper",
+        "First question?",
+        {"answer": "First grounded answer [Page 1].", "confidence": "high", "confidence_score": 92.0},
+        user_id="alice@example.com",
+    )
+    svc._record_chat_turn(
+        "alice_paper",
+        "Second question?",
+        {"answer": "Second grounded answer [Page 2].", "confidence": "medium", "confidence_score": 81.0},
+        user_id="alice@example.com",
+    )
+    alice_hist = svc.get_paper_chat_history("alice_paper", user_id="alice@example.com")
+    assert alice_hist["persistence"] == "authenticated"
+    assert [m["question"] for m in alice_hist["messages"]] == ["First question?", "Second question?"]
+
+    # API sync rejects guest with 401 and allows authenticated cross-user guard 403
+    from backend.api import main as main_mod
+    monkeypatch.setattr(main_mod, "research_service", svc)
+    monkeypatch.setattr(
+        auth_mod.user_store,
+        "get_user",
+        lambda email: {"email": email, "name": "Alice", "has_api_key": False} if email == "alice@example.com" else None,
+    )
+
+    guest_sync = client.post("/api/papers/alice_paper/chat-history/sync", json={"messages": []})
+    assert guest_sync.status_code == 401
+
+    alice_token = create_session_token("alice@example.com")
+    cross_hist = client.get(
+        "/api/papers/bobs_secret/chat-history",
+        headers={"Authorization": f"Bearer {alice_token}"},
+    )
+    assert cross_hist.status_code == 403
+
+    alice_api_hist = client.get(
+        "/api/papers/alice_paper/chat-history",
+        headers={"Authorization": f"Bearer {alice_token}"},
+    )
+    assert alice_api_hist.status_code == 200
+    assert len(alice_api_hist.json()["messages"]) == 2

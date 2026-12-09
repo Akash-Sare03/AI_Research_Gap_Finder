@@ -48,10 +48,11 @@ class SecurityConfigModel(BaseModel):
     MAX_CONTEXT_TOKENS: int = Field(default=6000, ge=500, le=32000)
     MAX_OUTPUT_TOKENS: int = Field(default=4096, ge=128, le=16384)
 
-    # Multi-Agent Execution Limits
+    # Multi-Agent & LLM Execution Limits
     MAX_AGENT_STEPS: int = Field(default=12, ge=1, le=50)
     AGENT_TIMEOUT_SECONDS: float = Field(default=60.0, ge=5.0, le=300.0)
     AGENT_PER_STEP_TIMEOUT_SECONDS: float = Field(default=25.0, ge=2.0, le=120.0)
+    LLM_TIMEOUT_SECONDS: float = Field(default=50.0, ge=5.0, le=300.0)
     MAX_PAPERS_PER_AGENT_RUN: int = Field(default=5, ge=1, le=20)
 
     # Rate Limiting & Budgets
@@ -157,6 +158,10 @@ class SecurityConfigModel(BaseModel):
                 "https://ai-research-gap-finder-wine.vercel.app",
             ]
         )
+        is_serverless = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+        default_agent_timeout = 55.0 if is_serverless else 150.0
+        default_step_timeout = 25.0 if is_serverless else 55.0
+        default_llm_timeout = 50.0 if is_serverless else 120.0
         return cls(
             MAX_FILE_SIZE_MB=_env_int("MAX_FILE_SIZE_MB", _env_int("MAX_UPLOAD_SIZE_MB", 50)),
             MAX_PDF_PAGES=_env_int("MAX_PDF_PAGES", 150),
@@ -168,8 +173,9 @@ class SecurityConfigModel(BaseModel):
             MAX_CONTEXT_TOKENS=_env_int("MAX_CONTEXT_TOKENS", 6000),
             MAX_OUTPUT_TOKENS=_env_int("MAX_OUTPUT_TOKENS", 4096),
             MAX_AGENT_STEPS=_env_int("MAX_AGENT_STEPS", 12),
-            AGENT_TIMEOUT_SECONDS=_env_float("AGENT_TIMEOUT_SECONDS", 60.0),
-            AGENT_PER_STEP_TIMEOUT_SECONDS=_env_float("AGENT_PER_STEP_TIMEOUT_SECONDS", 25.0),
+            AGENT_TIMEOUT_SECONDS=_env_float("AGENT_TIMEOUT_SECONDS", default_agent_timeout),
+            AGENT_PER_STEP_TIMEOUT_SECONDS=_env_float("AGENT_PER_STEP_TIMEOUT_SECONDS", default_step_timeout),
+            LLM_TIMEOUT_SECONDS=_env_float("LLM_TIMEOUT_SECONDS", default_llm_timeout),
             MAX_PAPERS_PER_AGENT_RUN=_env_int("MAX_PAPERS_PER_AGENT_RUN", 5),
             MAX_REQUESTS_PER_MINUTE=_env_int("MAX_REQUESTS_PER_MINUTE", 60),
             MAX_UPLOADS_PER_MINUTE=_env_int("MAX_UPLOADS_PER_MINUTE", 20),

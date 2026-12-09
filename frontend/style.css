@@ -3148,4 +3148,67 @@ body {
   line-height: 1.45;
 }
 
+/* Session & Warm Workspace Countdown Timer Badge */
+.session-timer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 16px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+  font-size: 0.74rem;
+  font-weight: 600;
+  font-family: 'JetBrains Mono', monospace;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.session-timer-badge:hover {
+  background: #e2e8f0;
+  border-color: #94a3b8;
+}
+
+.session-timer-badge.warm-ok {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #065f46;
+}
+
+.session-timer-badge.warm-warn {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+.session-timer-badge.warm-expired {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+/* Inline Google Auth Setup / Password Notice */
+.auth-info-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  font-size: 0.77rem;
+  line-height: 1.45;
+}
+
+@media (max-width: 768px) {
+  .session-timer-badge {
+    padding: 4px 8px;
+    font-size: 0.69rem;
+  }
+}
+
 

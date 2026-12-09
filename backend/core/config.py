@@ -1,6 +1,7 @@
 import os
 import secrets
 import tempfile
+import time
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -88,6 +89,13 @@ class Config:
     # Authentication & Security
     SECRET_KEY: str = _load_or_create_secret_key(DATA_DIR)
     SESSION_EXPIRE_DAYS: int = int(os.getenv("SESSION_EXPIRE_DAYS", "7"))
+    CONTAINER_STARTED_AT: int = int(time.time())
+    CONTAINER_IDLE_TTL_SECONDS: int = int(
+        os.getenv("CONTAINER_IDLE_TTL_SECONDS", "300" if IS_SERVERLESS else str(SESSION_EXPIRE_DAYS * 86400))
+    )
+    REQUEST_TIMEOUT_SECONDS: int = int(
+        os.getenv("REQUEST_TIMEOUT_SECONDS", "58" if IS_SERVERLESS else "180")
+    )
     MAX_UPLOAD_SIZE_MB: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", os.getenv("MAX_FILE_SIZE_MB", "50")))
 
     # Logging

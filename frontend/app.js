@@ -13,11 +13,129 @@ const state = {
   user: null,
   systemHasFallbackKey: true,
   searchFilter: '',
-  guestRemaining: 12
+  guestRemaining: 12,
+  googleClientId: '',
+  isServerless: false,
+  workspaceIdleTtlSec: 300,
+  requestTimeoutSec: 65,
+  warmExpiresAtMs: 0,
+  sessionExpiresAtMs: 0,
+  gisLoaded: false,
+  rehydratingWorkspace: false
 };
 
 // Global Per-Paper Data Store (Strict Paper Isolation)
 const paperDataCache = {};
+
+// Authenticated User Persistent Workspace Store (STRICTLY disabled in Guest Mode)
+const UserWorkspaceStore = {
+  _key(email) {
+    const clean = String(email || '').trim().toLowerCase();
+    return clean ? `scrutinai_ws_v1_${clean}` : null;
+  },
+  load(email) {
+    const k = this._key(email);
+    if (!k) return { papers: {}, chats: {}, activePaper: null };
+    try {
+      const raw = localStorage.getItem(k);
+      if (!raw) return { papers: {}, chats: {}, activePaper: null };
+      const parsed = JSON.parse(raw);
+      return {
+        papers: (parsed && typeof parsed.papers === 'object' && parsed.papers) ? parsed.papers : {},
+        chats: (parsed && typeof parsed.chats === 'object' && parsed.chats) ? parsed.chats : {},
+        activePaper: parsed && parsed.activePaper ? String(parsed.activePaper) : null
+      };
+    } catch (e) {
+      return { papers: {}, chats: {}, activePaper: null };
+    }
+  },
+  _save(email, ws) {
+    const k = this._key(email);
+    if (!k) return;
+    try {
+      localStorage.setItem(k, JSON.stringify(ws));
+    } catch (e) {
+      // Storage quota safeguard: prune oldest paper page snapshots if full while preserving chat history
+      try {
+        const pids = Object.keys(ws.papers || {});
+        if (pids.length > 1) {
+          delete ws.papers[pids[0]].pages;
+          localStorage.setItem(k, JSON.stringify(ws));
+        }
+      } catch (_) {}
+    }
+  },
+  savePaperSnapshot(email, paperId, payload) {
+    if (!state.user || !email || !paperId || !payload) return;
+    const ws = this.load(email);
+    const trimmedPages = Array.isArray(payload.pages)
+      ? payload.pages.slice(0, 120).map(p => ({
+          page_number: Number(p.page_number || 1),
+          content: String(p.content || '').slice(0, 22000)
+        }))
+      : (ws.papers[paperId] && ws.papers[paperId].pages) || [];
+    ws.papers[paperId] = {
+      paper_id: paperId,
+      filename: payload.filename || `${paperId}.pdf`,
+      title: payload.title || payload.filename || paperId,
+      file_hash: payload.file_hash || '',
+      total_pages: Number(payload.total_pages || trimmedPages.length || 0),
+      pages: trimmedPages,
+      updatedAt: Date.now()
+    };
+    this._save(email, ws);
+  },
+  getChats(email, paperId) {
+    if (!state.user || !email || !paperId) return [];
+    const ws = this.load(email);
+    return Array.isArray(ws.chats[paperId]) ? ws.chats[paperId] : [];
+  },
+  saveChatHistory(email, paperId, messages) {
+    if (!state.user || !email || !paperId) return;
+    const ws = this.load(email);
+    ws.chats[paperId] = Array.isArray(messages) ? messages.slice(-60) : [];
+    this._save(email, ws);
+  },
+  appendChatTurn(email, paperId, question, qaData) {
+    if (!state.user || !email || !paperId || !qaData || !qaData.answer) return;
+    const ws = this.load(email);
+    const existing = Array.isArray(ws.chats[paperId]) ? ws.chats[paperId] : [];
+    const qClean = String(question || '').trim();
+    const last = existing[existing.length - 1];
+    if (last && String(last.question || '').trim().toLowerCase() === qClean.toLowerCase()) {
+      last.answer = qaData.answer;
+      last.timestamp = new Date().toISOString();
+    } else {
+      existing.push({
+        id: `local_${Date.now()}`,
+        question: qClean,
+        answer: qaData.answer,
+        sources: Array.isArray(qaData.sources) ? qaData.sources.slice(0, 8) : [],
+        source_layer: qaData.source_layer || 'explicit',
+        layer_label: qaData.layer_label || 'Layer 1: Explicitly Grounded in Paper',
+        confidence: qaData.confidence || 'medium',
+        confidence_score: qaData.confidence_score || 0,
+        timestamp: new Date().toISOString()
+      });
+    }
+    ws.chats[paperId] = existing.slice(-60);
+    this._save(email, ws);
+  },
+  setActivePaper(email, paperId) {
+    if (!state.user || !email) return;
+    const ws = this.load(email);
+    ws.activePaper = paperId || null;
+    this._save(email, ws);
+  },
+  removePaper(email, paperId) {
+    if (!state.user || !email || !paperId) return;
+    const ws = this.load(email);
+    delete ws.papers[paperId];
+    delete ws.chats[paperId];
+    if (ws.activePaper === paperId) ws.activePaper = null;
+    this._save(email, ws);
+  }
+};
 
 // Client-Side XSS Sanitization Helpers (Zero-dependency DOMPurify-style defense)
 function sanitizeUrl(url) {
@@ -70,6 +188,8 @@ const elements = {
   // Top bar
   activePaperLabel: document.getElementById('activePaperLabel'),
   offlineBanner: document.getElementById('offlineBanner'),
+  sessionTimerBadge: document.getElementById('sessionTimerBadge'),
+  sessionTimerText: document.getElementById('sessionTimerText'),
   userProfileBtn: document.getElementById('userProfileBtn'),
   userEmailNav: document.getElementById('userEmailNav'),
   apiKeyBadgeNav: document.getElementById('apiKeyBadgeNav'),
@@ -160,6 +280,10 @@ const elements = {
   submitRegisterBtn: document.getElementById('submitRegisterBtn'),
   googleSignInBtn: document.getElementById('googleSignInBtn'),
   googleSignUpBtn: document.getElementById('googleSignUpBtn'),
+  googleAuthSetupNotice: document.getElementById('googleAuthSetupNotice'),
+  googleAuthNoticeText: document.getElementById('googleAuthNoticeText'),
+  googleSignInGisWrap: document.getElementById('googleSignInGisWrap'),
+  googleSignUpGisWrap: document.getElementById('googleSignUpGisWrap'),
   closeAuthModalBtn: document.getElementById('closeAuthModalBtn'),
   
   // API Key Modal
@@ -175,6 +299,7 @@ const elements = {
   userSettingsModal: document.getElementById('userSettingsModal'),
   settingsUserEmail: document.getElementById('settingsUserEmail'),
   settingsKeyMask: document.getElementById('settingsKeyMask'),
+  settingsSessionDuration: document.getElementById('settingsSessionDuration'),
   settingsChangeKeyBtn: document.getElementById('settingsChangeKeyBtn'),
   settingsOpenFaqBtn: document.getElementById('settingsOpenFaqBtn'),
   settingsLogoutBtn: document.getElementById('settingsLogoutBtn'),
@@ -194,6 +319,7 @@ async function startApp() {
   initNavigation();
   initRealAuthUI();
   initGoogleAuth();
+  initSessionTimerUI();
   initUpload();
   initChat();
   initTabs();
@@ -202,7 +328,11 @@ async function startApp() {
   initPaperSearch();
   
   await checkAuthStatus();
-  await fetchPapers();
+  if (state.user) {
+    await syncAuthenticatedWorkspaceOnLogin(false);
+  } else {
+    await fetchPapers();
+  }
 }
 
 if (document.readyState === 'loading') {
@@ -252,6 +382,22 @@ async function parseJsonSafely(res) {
   }
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 0) {
+  const effectiveTimeout = timeoutMs || Math.max(((state.requestTimeoutSec || 60) + 12) * 1000, 70000);
+  const controller = new AbortController();
+  const externalSignal = options.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  const timerId = setTimeout(() => controller.abort(), effectiveTimeout);
+  try {
+    return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 async function authFetch(url, options = {}) {
   if (!navigator.onLine) {
     showToast('Network offline. Action paused.', 'warning');
@@ -266,15 +412,18 @@ async function authFetch(url, options = {}) {
   options.headers = headers;
 
   try {
-    const res = await fetch(url, options);
+    const res = await fetchWithTimeout(url, options, options.timeoutMs || 0);
+    touchWarmWorkspaceTimer();
 
     if (res.status === 401) {
       localStorage.removeItem('rgf_token');
       state.authToken = null;
       state.user = null;
+      state.sessionExpiresAtMs = 0;
       updateUserNavUI();
+      renderSessionTimerPill();
       openAuthModal();
-      showToast('Session expired or login required.', 'warning');
+      showToast('Session expired or login required. Please sign in.', 'warning');
       throw new Error('Authentication required');
     }
 
@@ -293,6 +442,9 @@ async function authFetch(url, options = {}) {
 
     return res;
   } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Request timed out waiting for the LLM server. Please retry or check settings.');
+    }
     if (err.name === 'TypeError' && err.message.includes('fetch')) {
       showToast('Could not reach backend server. Please verify it is running.', 'error');
     }
@@ -338,15 +490,33 @@ async function checkAuthStatus() {
     
     if (res.ok) {
       const data = await res.json();
+      state.systemHasFallbackKey = data.system_has_fallback_key;
+      state.googleClientId = data.google_client_id || '';
+      state.isServerless = Boolean(data.is_serverless);
+      state.workspaceIdleTtlSec = Number(data.workspace_idle_ttl_seconds || (state.isServerless ? 300 : 7 * 86400));
+      state.requestTimeoutSec = Number(data.request_timeout_seconds || (state.isServerless ? 58 : 180));
+      touchWarmWorkspaceTimer();
+
       if (data.authenticated && data.user) {
         state.user = data.user;
-        state.systemHasFallbackKey = data.system_has_fallback_key;
+        if (data.session_remaining_seconds) {
+          state.sessionExpiresAtMs = Date.now() + (Number(data.session_remaining_seconds) * 1000);
+        }
         updateUserNavUI();
       } else {
+        if (state.authToken) {
+          localStorage.removeItem('rgf_token');
+          state.authToken = null;
+        }
         state.user = null;
-        state.systemHasFallbackKey = data.system_has_fallback_key;
+        state.sessionExpiresAtMs = 0;
         updateUserNavUI();
       }
+
+      if (state.googleClientId) {
+        ensureGoogleIdentityScript();
+      }
+      renderSessionTimerPill();
     }
 
     // Check guest remaining quota
@@ -401,19 +571,174 @@ function updateUserNavUI() {
   }
 }
 
+function touchWarmWorkspaceTimer() {
+  const ttlSec = state.isServerless ? (state.workspaceIdleTtlSec || 300) : (7 * 86400);
+  state.warmExpiresAtMs = Date.now() + (ttlSec * 1000);
+  renderSessionTimerPill();
+}
+
+function formatCountdownSeconds(totalSec) {
+  const sec = Math.max(0, Math.floor(totalSec));
+  if (sec >= 86400) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    return `${d}d ${h}h`;
+  }
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function renderSessionTimerPill() {
+  if (!elements.sessionTimerBadge || !elements.sessionTimerText) return;
+
+  if (state.isServerless) {
+    const remSec = Math.max(0, Math.floor((state.warmExpiresAtMs - Date.now()) / 1000));
+    const formatted = formatCountdownSeconds(remSec);
+    elements.sessionTimerText.textContent = `Warm: ${formatted}`;
+    elements.sessionTimerBadge.className = 'session-timer-badge ' + (
+      remSec === 0 ? 'warm-expired' : (remSec <= 60 ? 'warm-warn' : 'warm-ok')
+    );
+    elements.sessionTimerBadge.title = state.user
+      ? 'Serverless workspace warm timer (~5 min idle reset; logged-in workspace auto-syncs if recycled). Click to keep warm.'
+      : 'Demo guest workspace warm timer (~5 min serverless idle limit). Sign in for persistent auto-saved workspace.';
+    return;
+  }
+
+  if (state.user && state.sessionExpiresAtMs > Date.now()) {
+    const remSec = Math.max(0, Math.floor((state.sessionExpiresAtMs - Date.now()) / 1000));
+    elements.sessionTimerText.textContent = `Session: ${formatCountdownSeconds(remSec)}`;
+    elements.sessionTimerBadge.className = 'session-timer-badge warm-ok';
+    elements.sessionTimerBadge.title = 'Authenticated persistent session remaining duration. Click to verify workspace.';
+  } else {
+    elements.sessionTimerText.textContent = 'Guest Demo';
+    elements.sessionTimerBadge.className = 'session-timer-badge';
+    elements.sessionTimerBadge.title = 'Stateless Guest Demo Mode (history not saved). Sign in to save workspace & paper chats.';
+  }
+}
+
+async function sendKeepaliveHeartbeat(manual = false) {
+  try {
+    const savedPaperIds = (state.user && state.user.email)
+      ? Object.keys(UserWorkspaceStore.load(state.user.email).papers || {})
+      : [];
+    const headers = { 'Content-Type': 'application/json' };
+    if (state.authToken) headers['Authorization'] = `Bearer ${state.authToken}`;
+    const res = await fetch(`${API_BASE}/api/session/keepalive`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ paper_ids: savedPaperIds })
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    state.isServerless = Boolean(data.is_serverless);
+    state.workspaceIdleTtlSec = Number(data.workspace_idle_ttl_seconds || state.workspaceIdleTtlSec || 300);
+    touchWarmWorkspaceTimer();
+
+    if (state.user && Array.isArray(data.missing_paper_ids) && data.missing_paper_ids.length > 0) {
+      await syncAuthenticatedWorkspaceOnLogin(true);
+    }
+    if (manual) {
+      showToast('Session & workspace refreshed cleanly.', 'success');
+    }
+  } catch (e) {
+    if (manual) showToast('Could not reach server to refresh timer.', 'warning');
+  }
+}
+
+function initSessionTimerUI() {
+  touchWarmWorkspaceTimer();
+  setInterval(renderSessionTimerPill, 1000);
+  // Keep serverless container warm & detect idle resets every 90s when tab is active and idle
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && navigator.onLine && !state.isGenerating) {
+      sendKeepaliveHeartbeat(false);
+    }
+  }, 90000);
+
+  if (elements.sessionTimerBadge) {
+    elements.sessionTimerBadge.addEventListener('click', () => {
+      sendKeepaliveHeartbeat(true);
+    });
+  }
+}
+
+function ensureGoogleIdentityScript() {
+  if (!state.googleClientId || state.gisLoaded) return;
+  if (window.google && window.google.accounts && window.google.accounts.id) {
+    setupGoogleIdentityButtons();
+    return;
+  }
+  const script = document.createElement('script');
+  script.src = 'https://accounts.google.com/gsi/client';
+  script.async = true;
+  script.defer = true;
+  script.onload = () => {
+    setupGoogleIdentityButtons();
+  };
+  document.head.appendChild(script);
+}
+
+function setupGoogleIdentityButtons() {
+  if (!state.googleClientId || !window.google || !window.google.accounts || !window.google.accounts.id) return;
+  if (state.gisLoaded) return;
+  state.gisLoaded = true;
+  window.google.accounts.id.initialize({
+    client_id: state.googleClientId,
+    callback: handleGoogleCredentialResponse,
+    auto_select: false
+  });
+  if (elements.googleSignInGisWrap) {
+    elements.googleSignInGisWrap.style.display = 'block';
+    elements.googleSignInGisWrap.innerHTML = '';
+    window.google.accounts.id.renderButton(elements.googleSignInGisWrap, {
+      theme: 'outline',
+      size: 'large',
+      text: 'signin_with',
+      width: 360
+    });
+    if (elements.googleSignInBtn) elements.googleSignInBtn.style.display = 'none';
+  }
+  if (elements.googleSignUpGisWrap) {
+    elements.googleSignUpGisWrap.style.display = 'block';
+    elements.googleSignUpGisWrap.innerHTML = '';
+    window.google.accounts.id.renderButton(elements.googleSignUpGisWrap, {
+      theme: 'outline',
+      size: 'large',
+      text: 'signup_with',
+      width: 360
+    });
+    if (elements.googleSignUpBtn) elements.googleSignUpBtn.style.display = 'none';
+  }
+}
+
 function initGoogleAuth() {
-  const triggerGoogleLogin = () => {
-    const email = prompt("Sign in with Google\nEnter your Google email address (e.g., yourname@gmail.com):");
-    if (!email || !email.includes('@')) {
-      if (email) showToast("Valid email address required.", "warning");
+  const handleGoogleClickFallback = (mode) => {
+    if (state.googleClientId && window.google && window.google.accounts && window.google.accounts.id) {
+      setupGoogleIdentityButtons();
+      window.google.accounts.id.prompt();
       return;
     }
-    const cleanEmail = email.trim().toLowerCase();
-    executeGoogleBackendAuth(cleanEmail, cleanEmail.split('@')[0]);
+    if (elements.googleAuthSetupNotice) {
+      elements.googleAuthSetupNotice.style.display = 'flex';
+    }
+    if (elements.googleAuthNoticeText) {
+      elements.googleAuthNoticeText.textContent =
+        'One-click Google OAuth requires GOOGLE_CLIENT_ID on the server. Enter your Gmail/Email and create or sign in with your password below to unlock your persistent workspace!';
+    }
+    if (mode === 'signup') {
+      if (elements.regEmailInput) elements.regEmailInput.focus();
+    } else {
+      if (elements.loginEmailInput) elements.loginEmailInput.focus();
+    }
   };
 
-  if (elements.googleSignInBtn) elements.googleSignInBtn.addEventListener('click', triggerGoogleLogin);
-  if (elements.googleSignUpBtn) elements.googleSignUpBtn.addEventListener('click', triggerGoogleLogin);
+  if (elements.googleSignInBtn) {
+    elements.googleSignInBtn.addEventListener('click', () => handleGoogleClickFallback('signin'));
+  }
+  if (elements.googleSignUpBtn) {
+    elements.googleSignUpBtn.addEventListener('click', () => handleGoogleClickFallback('signup'));
+  }
 }
 
 function handleGoogleCredentialResponse(response) {
@@ -452,11 +777,14 @@ async function executeGoogleBackendAuth(email, name = '', picture = '', credenti
     localStorage.setItem('rgf_token', data.token);
     state.user = data.user;
     state.activePaper = null;
+    Object.keys(paperDataCache).forEach(k => delete paperDataCache[k]);
+    state.sessionExpiresAtMs = Date.now() + (7 * 86400 * 1000);
     elements.activePaperLabel.textContent = 'No paper selected';
     updateUserNavUI();
+    renderSessionTimerPill();
     closeAuthModal();
     showToast(`Signed in as ${data.user.name || data.user.email}!`, 'success');
-    await fetchPapers();
+    await syncAuthenticatedWorkspaceOnLogin(false);
     switchTab(state.activeTab);
   } catch (err) {
     showToast(err.message, 'error');
@@ -531,13 +859,16 @@ function initRealAuthUI() {
         localStorage.setItem('rgf_token', data.token);
         state.user = data.user;
         state.activePaper = null;
+        Object.keys(paperDataCache).forEach(k => delete paperDataCache[k]);
+        state.sessionExpiresAtMs = Date.now() + (7 * 86400 * 1000);
         elements.activePaperLabel.textContent = 'No paper selected';
         updateUserNavUI();
+        renderSessionTimerPill();
         closeAuthModal();
         showToast(`Welcome back, ${data.user.name || data.user.email}!`, 'success');
 
-        // Fetch user's isolated workspace papers
-        await fetchPapers();
+        // Fetch & restore user's isolated workspace papers and per-paper chat history
+        await syncAuthenticatedWorkspaceOnLogin(false);
         switchTab(state.activeTab);
       } catch (err) {
         showToast(err.message, 'error');
@@ -575,8 +906,11 @@ function initRealAuthUI() {
         localStorage.setItem('rgf_token', data.token);
         state.user = data.user;
         state.activePaper = null;
+        Object.keys(paperDataCache).forEach(k => delete paperDataCache[k]);
+        state.sessionExpiresAtMs = Date.now() + (7 * 86400 * 1000);
         elements.activePaperLabel.textContent = 'No paper selected';
         updateUserNavUI();
+        renderSessionTimerPill();
         closeAuthModal();
         showToast(`Account created! Welcome, ${data.user.name || data.user.email}!`, 'success');
 
@@ -585,7 +919,7 @@ function initRealAuthUI() {
           openApiKeyModal('To ensure maximum analysis quota, please enter your personal Groq API key.');
         }, 500);
 
-        await fetchPapers();
+        await syncAuthenticatedWorkspaceOnLogin(false);
         switchTab(state.activeTab);
       } catch (err) {
         showToast(err.message, 'error');
@@ -678,6 +1012,12 @@ function initRealAuthUI() {
 
 function openAuthModal() {
   if (!elements.authModal) return;
+  if (elements.googleAuthSetupNotice) {
+    elements.googleAuthSetupNotice.style.display = 'none';
+  }
+  if (state.googleClientId) {
+    ensureGoogleIdentityScript();
+  }
   elements.authModal.style.display = 'flex';
   initIcons();
 }
@@ -715,6 +1055,11 @@ function openUserSettingsModal() {
   if (elements.settingsKeyMask && state.user) {
     elements.settingsKeyMask.textContent = state.user.masked_key || 'No custom key configured';
   }
+  if (elements.settingsSessionDuration) {
+    elements.settingsSessionDuration.textContent = state.isServerless
+      ? '7 Days Token (Auto-syncs on serverless ~5m idle)'
+      : '7 Days Persistent';
+  }
   elements.userSettingsModal.style.display = 'flex';
   initIcons();
 }
@@ -740,10 +1085,14 @@ async function handleLogout() {
   state.authToken = null;
   state.user = null;
   state.activePaper = null;
+  state.sessionExpiresAtMs = 0;
+  Object.keys(paperDataCache).forEach(k => delete paperDataCache[k]);
   elements.activePaperLabel.textContent = 'No paper selected';
   updateUserNavUI();
+  renderSessionTimerPill();
   closeUserSettingsModal();
-  showToast('You have been signed out.', 'info');
+  resetChatStreamToWelcome();
+  showToast('You have been signed out. Switched to stateless Guest Mode.', 'info');
   await fetchPapers();
   switchTab(state.activeTab);
 }
@@ -981,6 +1330,7 @@ async function uploadExtractedLargePdf(file) {
     }
     throw new Error(data.detail || data.error || 'Upload failed');
   }
+  data._extractedPayload = payload;
   return data;
 }
 
@@ -1051,6 +1401,31 @@ async function uploadSinglePaper(file) {
     } else {
       showToast(`"${file.name}" added to library! Click it in the list on the left to start analysis.`, 'success');
     }
+
+    // Persist paper snapshot strictly for logged-in users (NEVER in Guest Mode)
+    if (state.user && state.user.email && data.paper_id) {
+      if (data._extractedPayload) {
+        UserWorkspaceStore.savePaperSnapshot(state.user.email, data.paper_id, {
+          filename: data.filename || file.name,
+          title: data.title || data._extractedPayload.title || file.name,
+          file_hash: data.file_hash || data._extractedPayload.file_hash,
+          total_pages: data.total_pages || data._extractedPayload.pages.length,
+          pages: data._extractedPayload.pages
+        });
+      } else {
+        extractPdfPagesClientSide(file).then(extracted => {
+          if (state.user && state.user.email && extracted && extracted.pages && extracted.pages.length > 0) {
+            UserWorkspaceStore.savePaperSnapshot(state.user.email, data.paper_id, {
+              filename: data.filename || file.name,
+              title: data.title || extracted.title || file.name,
+              file_hash: data.file_hash || extracted.file_hash,
+              total_pages: data.total_pages || extracted.pages.length,
+              pages: extracted.pages
+            });
+          }
+        }).catch(() => {});
+      }
+    }
     
     // Refresh library list so the new paper appears in the list on the left
     await fetchPapers();
@@ -1101,6 +1476,172 @@ async function fetchPapers() {
   } catch (err) {
     console.log('Error fetching papers:', err);
   }
+}
+
+async function rehydrateSinglePaperIfMissing(paperId) {
+  if (!state.user || !state.user.email || !paperId) return false;
+  const ws = UserWorkspaceStore.load(state.user.email);
+  const snap = ws.papers && ws.papers[paperId];
+  if (!snap || !Array.isArray(snap.pages) || snap.pages.length === 0) return false;
+
+  try {
+    const res = await authFetch(`${API_BASE}/api/upload/extracted`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: snap.filename || `${paperId}.pdf`,
+        title: snap.title || snap.filename || paperId,
+        file_hash: snap.file_hash || '',
+        pages: snap.pages
+      })
+    });
+    if (!res.ok) return false;
+    const upData = await parseJsonSafely(res);
+    const restoredId = upData.paper_id || paperId;
+    const savedChats = UserWorkspaceStore.getChats(state.user.email, paperId);
+    if (savedChats.length > 0) {
+      await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(restoredId)}/chat-history/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: savedChats })
+      }).catch(() => {});
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function syncAuthenticatedWorkspaceOnLogin(quiet = false) {
+  if (!state.user || !state.user.email || state.rehydratingWorkspace) return;
+  state.rehydratingWorkspace = true;
+  try {
+    await fetchPapers();
+    const ws = UserWorkspaceStore.load(state.user.email);
+    const serverIds = new Set((state.papers || []).map(p => p.paper_id));
+    const missingEntries = Object.values(ws.papers || {}).filter(
+      p => p && p.paper_id && !serverIds.has(p.paper_id) && Array.isArray(p.pages) && p.pages.length > 0
+    );
+
+    let restoredCount = 0;
+    for (const snap of missingEntries) {
+      const ok = await rehydrateSinglePaperIfMissing(snap.paper_id);
+      if (ok) restoredCount += 1;
+    }
+    if (restoredCount > 0) {
+      await fetchPapers();
+      if (!quiet) {
+        showToast(`Restored ${restoredCount} saved paper(s) into your workspace.`, 'info');
+      }
+    }
+
+    if (!quiet && state.papers && state.papers.length > 0) {
+      const preferred = (ws.activePaper && state.papers.some(p => p.paper_id === ws.activePaper))
+        ? ws.activePaper
+        : state.papers[0].paper_id;
+      await selectPaper(preferred, { quiet: true });
+    } else if (!quiet && (!state.papers || state.papers.length === 0)) {
+      resetChatStreamToWelcome();
+    }
+  } finally {
+    state.rehydratingWorkspace = false;
+  }
+}
+
+function resetChatStreamToWelcome(paperTitle = null) {
+  if (!elements.chatStream) return;
+  if (paperTitle) {
+    elements.chatStream.innerHTML = `
+      <div class="chat-bubble assistant">
+        <div class="avatar">
+          <i data-lucide="bot" style="width: 16px; height: 16px;"></i>
+        </div>
+        <div class="bubble-content">
+          <div class="badge-row">
+            <span class="status-badge blue">
+              <span class="status-dot high"></span>
+              <span>Research Assistant</span>
+            </span>
+          </div>
+          <div class="markdown-body">
+            <p>Active paper loaded: <strong>${escapeHtml(paperTitle)}</strong>.</p>
+            <p style="margin-top: 6px;">Ask any question below or click a prompt pill to analyze methodologies, gaps, and grounded citations.</p>
+          </div>
+        </div>
+      </div>
+    `;
+  } else {
+    elements.chatStream.innerHTML = `
+      <div class="chat-bubble assistant">
+        <div class="avatar">
+          <i data-lucide="bot" style="width: 16px; height: 16px;"></i>
+        </div>
+        <div class="bubble-content">
+          <div class="badge-row">
+            <span class="status-badge blue">
+              <span class="status-dot high"></span>
+              <span>Research Assistant</span>
+            </span>
+          </div>
+          <div class="markdown-body">
+            <p>Welcome to the ScrutinAI - Research Gap Finder. I assist researchers in critically analyzing papers from any scientific discipline, verifying claims against grounded passages, identifying unstated assumptions, and discovering unexplored research gaps.</p>
+            <p style="margin-top: 6px;">Please select any paper from your library on the left or upload a new PDF to begin inquiry.</p>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  initIcons();
+}
+
+async function loadChatHistoryForPaper(paperId) {
+  if (!elements.chatStream || !paperId) return;
+  const paper = state.papers.find(p => p.paper_id === paperId);
+  const paperTitle = paper ? (paper.title || paper.paper_id) : paperId;
+
+  // Guest mode keeps zero persistent chat history across papers/reloads
+  if (!state.user || !state.user.email) {
+    resetChatStreamToWelcome(paperTitle);
+    const localSessionTurns = (paperDataCache[paperId] && Array.isArray(paperDataCache[paperId].guestChat))
+      ? paperDataCache[paperId].guestChat
+      : [];
+    localSessionTurns.forEach(turn => {
+      appendChatBubble('user', turn.question);
+      appendAssistantAnswer(turn);
+    });
+    return;
+  }
+
+  resetChatStreamToWelcome(paperTitle);
+  let messages = [];
+  try {
+    const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/chat-history`);
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data.messages) && data.messages.length > 0) {
+        messages = data.messages;
+        UserWorkspaceStore.saveChatHistory(state.user.email, paperId, messages);
+      }
+    }
+  } catch (e) {}
+
+  if (messages.length === 0) {
+    messages = UserWorkspaceStore.getChats(state.user.email, paperId);
+    if (messages.length > 0) {
+      authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/chat-history/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages })
+      }).catch(() => {});
+    }
+  }
+
+  messages.forEach(turn => {
+    if (turn && turn.question && turn.answer) {
+      appendChatBubble('user', turn.question);
+      appendAssistantAnswer(turn);
+    }
+  });
 }
 
 function renderPaperList() {
@@ -1176,7 +1717,7 @@ function renderPaperList() {
   initIcons();
 }
 
-async function selectPaper(paperId) {
+async function selectPaper(paperId, options = {}) {
   state.activePaper = paperId;
   
   const paper = state.papers.find(p => p.paper_id === paperId);
@@ -1184,6 +1725,10 @@ async function selectPaper(paperId) {
   
   elements.activePaperLabel.textContent = paperTitle;
   elements.activePaperLabel.title = paperTitle;
+
+  if (state.user && state.user.email) {
+    UserWorkspaceStore.setActivePaper(state.user.email, paperId);
+  }
 
   document.querySelectorAll('.paper-item').forEach(el => {
     if (el.dataset.paperId === paperId) {
@@ -1193,9 +1738,12 @@ async function selectPaper(paperId) {
     }
   });
 
-  showToast(`Loaded "${paperTitle}"`, 'info');
+  if (!options.quiet) {
+    showToast(`Loaded "${paperTitle}"`, 'info');
+  }
 
-  // Switch tab content smoothly
+  // Load this specific paper's chat window & active tab content
+  await loadChatHistoryForPaper(paperId);
   switchTab(state.activeTab);
 }
 
@@ -1210,9 +1758,13 @@ async function deletePaper(paperId) {
     if (res.ok) {
       showToast(`Paper removed from workspace`, 'info');
       delete paperDataCache[paperId];
+      if (state.user && state.user.email) {
+        UserWorkspaceStore.removePaper(state.user.email, paperId);
+      }
       if (state.activePaper === paperId) {
         state.activePaper = null;
         elements.activePaperLabel.textContent = 'No paper selected';
+        resetChatStreamToWelcome();
       }
       await fetchPapers();
       switchTab(state.activeTab);
@@ -1260,7 +1812,7 @@ async function sendChatMessage(query) {
   elements.chatInput.value = '';
   elements.sendBtn.disabled = true;
 
-  // 2. Append Dynamic Multi-Stage Thinking Card
+  // 2. Append Dynamic Multi-Stage Thinking Card with Live Elapsed Timer
   const thinkingBubble = document.createElement('div');
   thinkingBubble.className = 'chat-bubble assistant thinking-state';
   thinkingBubble.innerHTML = `
@@ -1269,9 +1821,12 @@ async function sendChatMessage(query) {
     </div>
     <div class="bubble-content" style="flex: 1;">
       <div class="chat-thinking-card">
-        <div class="thinking-pulse-header">
-          <div class="thinking-pulse-dot"></div>
-          <span>PhD Research Agent is reasoning...</span>
+        <div class="thinking-pulse-header" style="justify-content: space-between; width: 100%;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <div class="thinking-pulse-dot"></div>
+            <span id="thinkHeaderText">PhD Research Agent is reasoning...</span>
+          </div>
+          <span id="thinkElapsedLabel" style="font-size: 0.72rem; color: var(--text-muted); font-family: 'JetBrains Mono', monospace;">0s</span>
         </div>
         <div class="thinking-steps-list">
           <div class="thinking-step-row" id="thinkStep1">
@@ -1293,6 +1848,17 @@ async function sendChatMessage(query) {
   elements.chatStream.appendChild(thinkingBubble);
   elements.chatStream.scrollTop = elements.chatStream.scrollHeight;
   initIcons();
+
+  const startMs = Date.now();
+  const elapsedInterval = setInterval(() => {
+    const sec = Math.floor((Date.now() - startMs) / 1000);
+    const el = thinkingBubble.querySelector('#thinkElapsedLabel');
+    const hdr = thinkingBubble.querySelector('#thinkHeaderText');
+    if (el) el.textContent = `${sec}s`;
+    if (hdr && sec >= 12) {
+      hdr.textContent = 'Still reasoning — deep LLM synthesis in progress (keeping workspace warm)...';
+    }
+  }, 1000);
 
   // Progressively update thinking steps
   const t1 = setTimeout(() => {
@@ -1319,8 +1885,9 @@ async function sendChatMessage(query) {
     }
   }, 1900);
 
+  state.isGenerating = true;
   try {
-    const res = await authFetch(`${API_BASE}/api/qa`, {
+    let res = await authFetch(`${API_BASE}/api/qa`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1329,6 +1896,25 @@ async function sendChatMessage(query) {
       })
     });
 
+    // If ephemeral serverless container recycled and returned 404, rehydrate authenticated user paper and retry once
+    if (res.status === 404 && state.user && state.user.email) {
+      const hdr = thinkingBubble.querySelector('#thinkHeaderText');
+      if (hdr) hdr.textContent = 'Re-syncing paper after serverless idle recycle...';
+      const rehydrated = await rehydrateSinglePaperIfMissing(state.activePaper);
+      if (rehydrated) {
+        await fetchPapers();
+        res = await authFetch(`${API_BASE}/api/qa`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: query,
+            paper_id: state.activePaper
+          })
+        });
+      }
+    }
+
+    clearInterval(elapsedInterval);
     clearTimeout(t1);
     clearTimeout(t2);
 
@@ -1345,13 +1931,24 @@ async function sendChatMessage(query) {
     }
 
     appendAssistantAnswer(data);
+    if (state.user && state.user.email) {
+      UserWorkspaceStore.appendChatTurn(state.user.email, state.activePaper, query, data);
+    } else {
+      if (!paperDataCache[state.activePaper]) paperDataCache[state.activePaper] = {};
+      if (!Array.isArray(paperDataCache[state.activePaper].guestChat)) {
+        paperDataCache[state.activePaper].guestChat = [];
+      }
+      paperDataCache[state.activePaper].guestChat.push(Object.assign({}, data, { question: query }));
+    }
     fetchGuestQuota();
   } catch (err) {
+    clearInterval(elapsedInterval);
     clearTimeout(t1);
     clearTimeout(t2);
     thinkingBubble.remove();
     appendChatBubble('assistant', `**Request Notice:** ${err.message}`);
   } finally {
+    state.isGenerating = false;
     elements.sendBtn.disabled = false;
     elements.chatStream.scrollTop = elements.chatStream.scrollHeight;
   }
