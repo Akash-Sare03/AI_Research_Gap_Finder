@@ -12,6 +12,49 @@ from ..security.rate_limiter import rate_limiter
 from ..security.security_config import security_config
 
 
+class GroqRateLimitError(RuntimeError):
+    """Raised when Groq API or daily safety budget hits a rate/daily limit (HTTP 429)."""
+
+    def __init__(
+        self,
+        message: str,
+        is_daily_limit: bool = True,
+        retry_after_seconds: Optional[float] = None,
+        is_developer_key: bool = False,
+    ):
+        super().__init__(message)
+        self.is_daily_limit = is_daily_limit
+        self.retry_after_seconds = retry_after_seconds
+        self.is_developer_key = is_developer_key
+
+
+def _parse_groq_rate_limit(err_msg: str) -> tuple[bool, Optional[float]]:
+    """Detect whether a 429 error represents daily TPD/RPD exhaustion vs short RPM burst."""
+    low = (err_msg or "").lower()
+    retry_sec: Optional[float] = None
+    m = re.search(r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", low)
+    if m:
+        h = int(m.group(1) or 0)
+        mins = int(m.group(2) or 0)
+        secs = float(m.group(3) or 0)
+        retry_sec = h * 3600 + mins * 60 + secs
+
+    is_daily = any(
+        tok in low
+        for tok in ("per day", "tpd", "rpd", "tokens per day", "requests per day", "daily", "limit reached for today")
+    ) or (retry_sec is not None and retry_sec >= 300)
+    return is_daily, retry_sec
+
+
+def _is_developer_preview_key(active_key: str) -> bool:
+    candidates = [
+        (Config.GROQ_API_KEY or "").strip(),
+        os.getenv("GROQ_API_KEY", "").strip(),
+        os.getenv("DEVELOPER_GROQ_API_KEY", "").strip(),
+    ]
+    return bool(active_key and active_key.strip() in [c for c in candidates if c])
+
+
 def _sanitize_llm_error(err: Exception, secret_key: str = "") -> str:
     msg = str(err)
     if secret_key and len(secret_key) > 6:
@@ -81,9 +124,21 @@ class LLMService:
             raise ValueError("No Groq API key available. Please enter your Groq API key to proceed.")
 
         effective_scope = user_scope or user_id or "system"
+        is_dev_key = _is_developer_preview_key(active_key)
         allowed_budget, _ = rate_limiter.check_and_increment_daily_budget(effective_scope)
         if not allowed_budget:
-            raise RuntimeError("Daily LLM safety budget exceeded. Please try again tomorrow or increase MAX_DAILY_LLM_BUDGET.")
+            if is_dev_key:
+                from .auth import guest_quota
+
+                guest_quota.mark_developer_key_exhausted(
+                    is_daily_limit=True,
+                    reason="Daily developer LLM safety budget reached.",
+                )
+            raise GroqRateLimitError(
+                "Today's free Groq API preview limit has been reached. Please sign in and add your own free Groq API key (from console.groq.com), or come back tomorrow!",
+                is_daily_limit=True,
+                is_developer_key=is_dev_key,
+            )
 
         effective_max_tokens = min(
             int(max_tokens or security_config.MAX_OUTPUT_TOKENS),
@@ -100,6 +155,7 @@ class LLMService:
         client = self.get_client(active_key)
         models_to_try = [self.model_name] + [m for m in self.MODELS if m != self.model_name]
         last_error = None
+        saw_rate_limit_err: Optional[str] = None
 
         for model in models_to_try:
             try:
@@ -122,33 +178,76 @@ class LLMService:
                 last_error = Exception(err_str)
                 if "401" in err_str or "invalid_api_key" in err_str.lower():
                     raise ValueError("Your Groq API key is invalid or expired. Please update it in Settings.")
-                elif "429" in err_str or "rate_limit" in err_str.lower():
+                elif "429" in err_str or "rate_limit" in err_str.lower() or "rate limit" in err_str.lower():
+                    saw_rate_limit_err = saw_rate_limit_err or err_str
                     continue
                 continue
 
-        # Try LangChain fallback
-        try:
-            lc_llm = ChatGroq(
-                groq_api_key=active_key,
-                model_name="qwen/qwen3.8-27b",
-                temperature=temperature,
-                max_tokens=effective_max_tokens,
-                timeout=security_config.LLM_TIMEOUT_SECONDS,
-            )
-            messages = [
-                SystemMessage(content=system_instruction),
-                HumanMessage(content=prompt),
-            ]
-            res = lc_llm.invoke(messages)
-            if res and res.content and res.content.strip():
-                clean_res = re.sub(r"<think>.*?</think>", "", res.content, flags=re.DOTALL).strip()
-                return clean_res
-        except Exception as e:
-            last_error = Exception(_sanitize_llm_error(e, active_key))
+        # Try LangChain fallback only if no 429 rate-limit exhausted all direct Groq models
+        if not saw_rate_limit_err:
+            try:
+                lc_llm = ChatGroq(
+                    groq_api_key=active_key,
+                    model_name="qwen/qwen3.8-27b",
+                    temperature=temperature,
+                    max_tokens=effective_max_tokens,
+                    timeout=security_config.LLM_TIMEOUT_SECONDS,
+                )
+                messages = [
+                    SystemMessage(content=system_instruction),
+                    HumanMessage(content=prompt),
+                ]
+                res = lc_llm.invoke(messages)
+                if res and res.content and res.content.strip():
+                    clean_res = re.sub(r"<think>.*?</think>", "", res.content, flags=re.DOTALL).strip()
+                    return clean_res
+            except Exception as e:
+                err_lc = _sanitize_llm_error(e, active_key)
+                last_error = Exception(err_lc)
+                if "429" in err_lc or "rate_limit" in err_lc.lower() or "rate limit" in err_lc.lower():
+                    saw_rate_limit_err = err_lc
 
-        err_msg = str(last_error) if last_error else "Unknown LLM error"
-        if "429" in err_msg or "rate_limit" in err_msg.lower():
-            raise Exception("You have reached your Groq API rate limit. Please wait a moment or update your API key in Settings.")
+        err_msg = saw_rate_limit_err or (str(last_error) if last_error else "Unknown LLM error")
+        if "429" in err_msg or "rate_limit" in err_msg.lower() or "rate limit" in err_msg.lower():
+            is_daily, retry_sec = _parse_groq_rate_limit(err_msg)
+            if is_dev_key:
+                try:
+                    from .auth import guest_quota
+
+                    guest_quota.mark_developer_key_exhausted(
+                        is_daily_limit=is_daily,
+                        retry_after_seconds=retry_sec,
+                        reason=err_msg,
+                    )
+                except Exception:
+                    pass
+                if is_daily:
+                    raise GroqRateLimitError(
+                        "Today's free Groq API preview limit has been reached on the shared demo key. Please sign in with your account and add your own free Groq API key (console.groq.com), or try the free preview tomorrow.",
+                        is_daily_limit=True,
+                        retry_after_seconds=retry_sec,
+                        is_developer_key=True,
+                    )
+                wait_hint = f"~{int(retry_sec)}s" if retry_sec else "a few seconds"
+                raise GroqRateLimitError(
+                    f"The shared free preview API is temporarily busy (rate limit). Please wait {wait_hint} and retry, or sign in with your own free Groq API key.",
+                    is_daily_limit=False,
+                    retry_after_seconds=retry_sec or 60,
+                    is_developer_key=True,
+                )
+            if is_daily:
+                raise GroqRateLimitError(
+                    "Your Groq API key has reached its daily rate limit for today. Please wait until tomorrow's reset or switch keys in Settings.",
+                    is_daily_limit=True,
+                    retry_after_seconds=retry_sec,
+                    is_developer_key=False,
+                )
+            raise GroqRateLimitError(
+                "You have reached your Groq API rate limit. Please wait a moment before trying again, or update your API key in Settings.",
+                is_daily_limit=False,
+                retry_after_seconds=retry_sec or 30,
+                is_developer_key=False,
+            )
 
         raise Exception(f"LLM generation failed: {err_msg}")
 

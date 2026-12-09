@@ -2,7 +2,7 @@
 
 import re
 from typing import List, Dict, Any, Optional
-from ..core.llm import LLMService
+from ..core.llm import LLMService, GroqRateLimitError
 from ..security.prompt_injection import prompt_injection_detector
 from ..security.output_validator import output_guard
 
@@ -237,6 +237,8 @@ Generate 5 distinct categories of 'New to the World' discoveries. Format STRICTL
             parsed = self._parse_novel_discoveries(clean_resp, active_domain, paper_id, title)
             parsed["evidence_tier"] = "speculative_hypothesis"
             return parsed
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"Novel discovery generation error: {e}")
             return self._build_domain_fallback(active_domain, paper_id, title)

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from ..document.processor import DocumentProcessor
 from ..vectorstore.chroma_store import ChromaStore
 from ..core.config import Config
-from ..core.llm import LLMService
+from ..core.llm import LLMService, GroqRateLimitError
 from ..core.embeddings import EmbeddingService
 from ..security import (
     audit_logger,
@@ -813,6 +813,8 @@ Domain: {detected_domain}
                     api_key=api_key,
                     user_scope=user_scope,
                 )
+            except GroqRateLimitError:
+                raise
             except Exception as e:
                 print(f"LLM Generation notice in QA: {e}")
 
@@ -891,7 +893,7 @@ Domain: {detected_domain}
 
             return res_payload
 
-        except PermissionError:
+        except (PermissionError, GroqRateLimitError):
             raise
         except Exception as e:
             return {
@@ -1293,6 +1295,8 @@ Detected Domain: {domain}
             parsed = self._parse_json_simplified_summary(raw)
             if parsed and not self._is_stale_template_summary(parsed):
                 llm_ok = True
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"LLM JSON generation notice: {e}")
 
@@ -1431,6 +1435,8 @@ IMPACT: <1 simple sentence stating the results, findings, or performance gain>""
                         "impact": imp or "Empirical evaluations demonstrate significant performance improvements over existing baselines."
                     }
                 }
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"Narrative extraction notice: {e}")
         
@@ -1505,6 +1511,8 @@ IMPACT: <1 simple sentence stating the results, findings, or performance gain>""
                         "explanation": d.get("the_core_paradigm") or d.get("why_it_is_new", "Introduces a domain-specific finding."),
                         "what_it_enables": d.get("impact", "Enables deeper empirical and policy analysis."),
                     })
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"Novel discovery mapping notice: {e}")
 

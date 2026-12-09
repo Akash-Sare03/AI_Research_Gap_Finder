@@ -6,7 +6,7 @@ import json
 import re
 import time
 
-from ..core.llm import LLMService
+from ..core.llm import LLMService, GroqRateLimitError
 from ..security.agent_permissions import agent_security
 from ..security.audit_logger import audit_logger
 from ..security.output_validator import output_guard
@@ -525,6 +525,8 @@ Respond ONLY with valid JSON:
                 clean_json.setdefault("structural_contradictions", [])
                 clean_json.setdefault("unexplored_dimensions", [])
                 return clean_json
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"OntologyMapper notice: {e}")
 
@@ -648,6 +650,8 @@ Respond ONLY with valid JSON:
                 clean_json["theoretical_foundation"] = found
                 clean_json["theoretical_basis"] = found
                 return clean_json
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"HypothesisTheorist notice: {e}")
 
@@ -725,6 +729,8 @@ Respond ONLY with valid JSON:
                 if not clean_json.get("fatal_flaws") and isinstance(vulns, list):
                     clean_json["fatal_flaws"] = "\n".join(f"- {v}" for v in vulns)
                 return clean_json
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"PeerReferee notice: {e}")
 
@@ -807,6 +813,8 @@ Respond ONLY with valid JSON:
                 clean_json["corrective_adjustment"] = adj
                 clean_json.setdefault("pivot_executed", requires_pivot)
                 return clean_json
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"SelfCorrectionLead notice: {e}")
 
@@ -913,6 +921,8 @@ Respond ONLY with valid JSON:
                 clean_json["audited_breakthrough_summary"] = insight
                 clean_json.setdefault("mechanism_label", mech_label)
                 return clean_json
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             print(f"BlueprintArchitect notice: {e}")
 

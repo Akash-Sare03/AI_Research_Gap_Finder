@@ -47,3 +47,33 @@ def test_guest_quota_tracker_per_user_and_shared_pool_caps():
     r_block_global = tracker.check_and_increment("guest_5.6.7.8")
     assert r_block_global["allowed"] is False
     assert r_block_global["reason"] == "global_pool_exhausted"
+
+
+def test_guest_quota_persists_to_disk_syncs_hint_and_marks_dev_key_exhausted(tmp_path):
+    q_file = tmp_path / "guest_quota.json"
+    t1 = GuestQuotaTracker(max_free_ops=12, storage_path=q_file)
+    for _ in range(4):
+        assert t1.check_and_increment("guest_10.0.0.1", extra_client_id="guest_bid_abc12345")["allowed"] is True
+
+    # New instance simulates container restart reading persisted quota file
+    t2 = GuestQuotaTracker(max_free_ops=12, storage_path=q_file)
+    st = t2.get_status("guest_10.0.0.1")
+    assert st["used"] == 4
+    assert st["remaining"] == 8
+
+    # Fresh cold tracker without file syncs higher client used_hint cleanly (never jumps back to 12)
+    t_cold = GuestQuotaTracker(max_free_ops=12)
+    st_hint = t_cold.get_status("guest_10.0.0.99", used_hint=10)
+    assert st_hint["used"] == 10
+    assert st_hint["remaining"] == 2
+
+    # Upstream developer key exhaustion forces remaining=0 across status & increment
+    t2.mark_developer_key_exhausted(is_daily_limit=True, reason="Rate limit reached: Tokens per Day (TPD)")
+    t3 = GuestQuotaTracker(max_free_ops=12, storage_path=q_file)
+    st_ex = t3.get_status("guest_new_ip")
+    assert st_ex["remaining"] == 0
+    assert st_ex["dev_key_exhausted"] is True
+    assert st_ex["is_daily_limit"] is True
+    inc_ex = t3.check_and_increment("guest_new_ip")
+    assert inc_ex["allowed"] is False
+    assert inc_ex["reason"] == "dev_key_daily_exhausted"

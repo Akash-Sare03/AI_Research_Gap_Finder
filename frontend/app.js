@@ -14,6 +14,7 @@ const state = {
   systemHasFallbackKey: true,
   searchFilter: '',
   guestRemaining: 12,
+  devKeyExhausted: false,
   googleClientId: '',
   isServerless: false,
   workspaceIdleTtlSec: 300,
@@ -26,6 +27,92 @@ const state = {
 
 // Global Per-Paper Data Store (Strict Paper Isolation)
 const paperDataCache = {};
+
+// Browser-Persisted Daily Guest Quota Store (survives tab closes & serverless cold starts)
+const GuestQuotaStore = {
+  KEY: 'scrutinai_guest_quota_v1',
+  _todayUtc() {
+    return new Date().toISOString().slice(0, 10);
+  },
+  _ensureGuestId(existingId) {
+    if (existingId && /^[A-Za-z0-9_-]{8,64}$/.test(existingId)) return existingId;
+    const rand = Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+    return `gq_${rand}`;
+  },
+  load() {
+    const today = this._todayUtc();
+    try {
+      const raw = localStorage.getItem(this.KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const guestId = this._ensureGuestId(parsed && parsed.guestId);
+        if (parsed && parsed.date === today) {
+          return {
+            guestId,
+            date: today,
+            used: Math.max(0, Math.min(12, Number(parsed.used || 0))),
+            remaining: Math.max(0, Math.min(12, parsed.remaining !== undefined ? Number(parsed.remaining) : 12)),
+            devKeyExhausted: Boolean(parsed.devKeyExhausted),
+            exhaustedReason: String(parsed.exhaustedReason || '')
+          };
+        }
+        const reset = { guestId, date: today, used: 0, remaining: 12, devKeyExhausted: false, exhaustedReason: '' };
+        localStorage.setItem(this.KEY, JSON.stringify(reset));
+        return reset;
+      }
+    } catch (e) {}
+    const fresh = { guestId: this._ensureGuestId(''), date: today, used: 0, remaining: 12, devKeyExhausted: false, exhaustedReason: '' };
+    try { localStorage.setItem(this.KEY, JSON.stringify(fresh)); } catch (e) {}
+    return fresh;
+  },
+  _save(rec) {
+    try { localStorage.setItem(this.KEY, JSON.stringify(rec)); } catch (e) {}
+  },
+  getHeaders() {
+    if (state.user) return {};
+    const rec = this.load();
+    return {
+      'X-Guest-Id': rec.guestId,
+      'X-Guest-Used': String(rec.used || 0)
+    };
+  },
+  syncFromServer(serverData) {
+    if (!serverData || serverData.is_unlimited) return { remaining: 'unlimited', devKeyExhausted: false };
+    const rec = this.load();
+    const sUsed = Number(serverData.used || 0);
+    const sRem = Number(serverData.remaining !== undefined ? serverData.remaining : 12);
+    const mergedUsed = Math.max(rec.used, sUsed);
+    const devEx = Boolean(serverData.dev_key_exhausted || rec.devKeyExhausted);
+    const mergedRem = devEx ? 0 : Math.min(rec.remaining, sRem, Math.max(0, 12 - mergedUsed));
+    rec.used = mergedUsed;
+    rec.remaining = mergedRem;
+    rec.devKeyExhausted = devEx;
+    if (serverData.exhausted_reason) rec.exhaustedReason = String(serverData.exhausted_reason);
+    this._save(rec);
+    return rec;
+  },
+  recordOperationUsed() {
+    if (state.user) return;
+    const rec = this.load();
+    rec.used = Math.min(12, (rec.used || 0) + 1);
+    rec.remaining = rec.devKeyExhausted ? 0 : Math.max(0, Math.min(rec.remaining, 12 - rec.used));
+    this._save(rec);
+    state.guestRemaining = rec.remaining;
+    updateUserNavUI();
+  },
+  markExhausted(isDaily = true, reason = '') {
+    const rec = this.load();
+    if (isDaily) {
+      rec.devKeyExhausted = true;
+      rec.remaining = 0;
+      if (reason) rec.exhaustedReason = reason;
+      this._save(rec);
+      state.guestRemaining = 0;
+      state.devKeyExhausted = true;
+      updateUserNavUI();
+    }
+  }
+};
 
 // Authenticated User Persistent Workspace Store (STRICTLY disabled in Guest Mode)
 const UserWorkspaceStore = {
@@ -308,6 +395,13 @@ const elements = {
   // FAQ Modal
   faqModal: document.getElementById('faqModal'),
   closeFaqBtn: document.getElementById('closeFaqBtn'),
+
+  // Quota Limit Modal
+  quotaLimitModal: document.getElementById('quotaLimitModal'),
+  quotaLimitTitle: document.getElementById('quotaLimitTitle'),
+  quotaLimitMsg: document.getElementById('quotaLimitMsg'),
+  quotaSignInBtn: document.getElementById('quotaSignInBtn'),
+  quotaDismissBtn: document.getElementById('quotaDismissBtn'),
 };
 
 // -----------------------------------------------------------------------------
@@ -404,12 +498,25 @@ async function authFetch(url, options = {}) {
     throw new Error('Network offline');
   }
 
-  const headers = Object.assign({}, options.headers || {});
+  const headers = Object.assign({}, GuestQuotaStore.getHeaders(), options.headers || {});
   const token = localStorage.getItem('rgf_token');
   if (token && !headers['Authorization']) {
     headers['Authorization'] = `Bearer ${token}`;
   }
   options.headers = headers;
+
+  const isLlmActionUrl = (u) => {
+    const s = String(u || '');
+    return (
+      s.includes('/api/qa') ||
+      s.includes('/ask') ||
+      s.includes('/simplified-summary') ||
+      s.includes('/analysis') ||
+      s.includes('/novel-discovery') ||
+      s.includes('/autonomous-discovery') ||
+      s.includes('/compare')
+    );
+  };
 
   try {
     const res = await fetchWithTimeout(url, options, options.timeoutMs || 0);
@@ -429,15 +536,26 @@ async function authFetch(url, options = {}) {
 
     if (res.status === 429) {
       const errData = await parseJsonSafely(res);
-      const msg = errData.detail || 'Free trial or Groq API rate limit reached.';
-      showToast(msg, 'warning');
-      fetchGuestQuota();
-      if (!state.user) {
-        openAuthModal();
-      } else {
-        openApiKeyModal(msg);
+      const isDaily = errData.is_daily_limit !== false;
+      const isDevEx = Boolean(errData.dev_key_exhausted || res.headers.get('x-dev-key-exhausted') === 'true');
+      const msg = errData.detail || (
+        isDaily
+          ? "Today's free Groq API preview limit has been reached. Please sign in with your account and add your own free Groq API key, or try the free preview again tomorrow!"
+          : 'Free preview or Groq API rate limit reached. Please wait a moment or sign in with your own free Groq API key.'
+      );
+      if (isDevEx || !state.user) {
+        GuestQuotaStore.markExhausted(isDaily, msg);
       }
+      fetchGuestQuota();
+      openQuotaLimitModal(
+        msg,
+        isDaily ? "Today's Free Preview Limit Reached" : 'API Rate Limit Reached'
+      );
       throw new Error(msg);
+    }
+
+    if (res.ok && !state.user && isLlmActionUrl(url)) {
+      GuestQuotaStore.recordOperationUsed();
     }
 
     return res;
@@ -528,21 +646,23 @@ async function checkAuthStatus() {
 
 async function fetchGuestQuota() {
   try {
-    const res = await fetch(`${API_BASE}/api/auth/guest-status`, {
-      headers: state.authToken ? { 'Authorization': `Bearer ${state.authToken}` } : {}
-    });
+    const reqHeaders = Object.assign(
+      {},
+      GuestQuotaStore.getHeaders(),
+      state.authToken ? { 'Authorization': `Bearer ${state.authToken}` } : {}
+    );
+    const res = await fetch(`${API_BASE}/api/auth/guest-status`, { headers: reqHeaders });
     if (res.ok) {
       const data = await res.json();
-      state.guestRemaining = data.remaining;
-      if (!state.user && elements.apiKeyBadgeNav) {
-        if (data.remaining > 0) {
-          elements.apiKeyBadgeNav.className = 'nav-key-badge success';
-          elements.apiKeyBadgeNav.innerHTML = `<i class="fa-solid fa-bolt" style="font-size: 10px;"></i><span>${data.remaining} Free Preview</span>`;
-        } else {
-          elements.apiKeyBadgeNav.className = 'nav-key-badge warning';
-          elements.apiKeyBadgeNav.innerHTML = `<i class="fa-solid fa-lock" style="font-size: 10px;"></i><span>Trial Ended</span>`;
-        }
+      if (data.is_unlimited) {
+        state.guestRemaining = 'unlimited';
+        state.devKeyExhausted = false;
+      } else {
+        const synced = GuestQuotaStore.syncFromServer(data);
+        state.guestRemaining = synced.remaining;
+        state.devKeyExhausted = Boolean(synced.devKeyExhausted);
       }
+      updateUserNavUI();
     }
   } catch (e) {}
 }
@@ -555,18 +675,24 @@ function updateUserNavUI() {
     if (state.user.has_api_key) {
       elements.apiKeyBadgeNav.className = 'nav-key-badge success';
       elements.apiKeyBadgeNav.innerHTML = '<i class="fa-solid fa-key" style="font-size: 10px;"></i><span>Key Active</span>';
+    } else if (state.devKeyExhausted || state.guestRemaining === 0) {
+      elements.apiKeyBadgeNav.className = 'nav-key-badge warning';
+      elements.apiKeyBadgeNav.innerHTML = '<i class="fa-solid fa-hourglass-end" style="font-size: 10px;"></i><span>0 Preview Left</span>';
     } else {
       elements.apiKeyBadgeNav.className = 'nav-key-badge warning';
       elements.apiKeyBadgeNav.innerHTML = '<i class="fa-solid fa-key" style="font-size: 10px;"></i><span>No Custom Key</span>';
     }
   } else {
     elements.userEmailNav.textContent = 'Guest Mode (Sign In)';
-    if (state.guestRemaining > 0) {
+    if (state.devKeyExhausted) {
+      elements.apiKeyBadgeNav.className = 'nav-key-badge warning';
+      elements.apiKeyBadgeNav.innerHTML = '<i class="fa-solid fa-hourglass-end" style="font-size: 10px;"></i><span>Daily Limit (0/12)</span>';
+    } else if (state.guestRemaining > 0) {
       elements.apiKeyBadgeNav.className = 'nav-key-badge success';
       elements.apiKeyBadgeNav.innerHTML = `<i class="fa-solid fa-bolt" style="font-size: 10px;"></i><span>${state.guestRemaining} Free Preview</span>`;
     } else {
       elements.apiKeyBadgeNav.className = 'nav-key-badge warning';
-      elements.apiKeyBadgeNav.innerHTML = '<i class="fa-solid fa-user-lock" style="font-size: 10px;"></i><span>Sign In</span>';
+      elements.apiKeyBadgeNav.innerHTML = '<i class="fa-solid fa-lock" style="font-size: 10px;"></i><span>0 Left (Trial Ended)</span>';
     }
   }
 }
@@ -1008,6 +1134,39 @@ function initRealAuthUI() {
   }
   if (elements.closeFaqBtn) elements.closeFaqBtn.addEventListener('click', closeFaqModal);
   if (elements.settingsLogoutBtn) elements.settingsLogoutBtn.addEventListener('click', handleLogout);
+
+  if (elements.quotaSignInBtn) {
+    elements.quotaSignInBtn.addEventListener('click', () => {
+      closeQuotaLimitModal();
+      if (state.user) {
+        openApiKeyModal("Add your own free Groq API key (console.groq.com) to continue immediately.");
+      } else {
+        openAuthModal();
+      }
+    });
+  }
+  if (elements.quotaDismissBtn) {
+    elements.quotaDismissBtn.addEventListener('click', closeQuotaLimitModal);
+  }
+}
+
+function openQuotaLimitModal(msg = '', title = "Today's Free Preview Limit Reached") {
+  if (!elements.quotaLimitModal) return;
+  if (elements.quotaLimitTitle) elements.quotaLimitTitle.textContent = title;
+  if (elements.quotaLimitMsg) {
+    elements.quotaLimitMsg.textContent = msg || "Today's free Groq API preview limit has been reached. Sign in with your account and add your own free Groq API key (from console.groq.com), or come back tomorrow for a fresh free preview.";
+  }
+  if (elements.quotaSignInBtn) {
+    elements.quotaSignInBtn.innerHTML = state.user
+      ? '<i class="fa-solid fa-key" style="font-size: 13px;"></i><span>Add My Free Groq API Key</span>'
+      : '<i class="fa-solid fa-key" style="font-size: 13px;"></i><span>Sign In & Add My Free Groq API Key</span>';
+  }
+  elements.quotaLimitModal.style.display = 'flex';
+  initIcons();
+}
+
+function closeQuotaLimitModal() {
+  if (elements.quotaLimitModal) elements.quotaLimitModal.style.display = 'none';
 }
 
 function openAuthModal() {

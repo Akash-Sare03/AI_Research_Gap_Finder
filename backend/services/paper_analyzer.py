@@ -4,7 +4,7 @@ import re
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 
-from ..core.llm import LLMService
+from ..core.llm import LLMService, GroqRateLimitError
 from ..core.embeddings import EmbeddingService
 from ..vectorstore.chroma_store import ChromaStore
 from ..analysis.external_researcher import ExternalResearcher
@@ -144,6 +144,8 @@ For EACH improvement, provide:
                 detected_domain=domain,
             )
             raw_analysis = val_out.sanitized_text
+        except GroqRateLimitError:
+            raise
         except Exception as e:
             raw_analysis = f"Analysis generation notice: {e}"
         

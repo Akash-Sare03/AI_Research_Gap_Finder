@@ -301,3 +301,65 @@ def test_per_paper_chat_history_persists_for_auth_only_and_denies_cross_user(mon
     )
     assert alice_api_hist.status_code == 200
     assert len(alice_api_hist.json()["messages"]) == 2
+
+
+def test_upstream_groq_daily_limit_propagates_429_and_updates_guest_status(monkeypatch, tmp_path):
+    from backend.api import main as main_mod
+    from backend.core import auth as auth_mod
+    from backend.core.auth import GuestQuotaTracker
+    from backend.core.config import Config
+    from backend.core.llm import LLMService
+    from backend.services.research_service import ResearchService
+
+    fresh_quota = GuestQuotaTracker(max_free_ops=12, storage_path=tmp_path / "gq.json")
+    monkeypatch.setattr(auth_mod, "guest_quota", fresh_quota)
+    monkeypatch.setattr(main_mod, "guest_quota", fresh_quota)
+    monkeypatch.setattr(Config, "GROQ_API_KEY", "gsk_fake_developer_key_123456")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_fake_developer_key_123456")
+
+    svc = ResearchService()
+    svc.cache_dir = tmp_path / "cache"
+    svc.cache_dir.mkdir(parents=True, exist_ok=True)
+    svc._qa_caches = {}
+
+    sample_chunks = [
+        {
+            "id": "g_1",
+            "text": "Sample agricultural research text [Page 1].",
+            "metadata": {"paper_id": "demo_p", "title": "Demo Paper", "page_number": 1, "total_pages": 2, "user_id": "guest"},
+        }
+    ]
+    svc.vectorstore.get_paper_chunks = lambda pid, user_id=None, limit=None: sample_chunks
+    svc.vectorstore.paper_exists_for_other_user = lambda pid, user_id=None: False
+    svc.vectorstore.search_with_filter = lambda **kwargs: [{**sample_chunks[0], "distance": 0.1}]
+    svc.embedder.embed_text = lambda t: [0.1]
+
+    class _RateLimitedCompletions:
+        def create(self, **kwargs):
+            raise Exception("Error code: 429 - Rate limit reached for Tokens per Day (TPD). Please try again in 4h10m5s.")
+
+    class _RateLimitedClient:
+        chat = type("C", (), {"completions": _RateLimitedCompletions()})()
+
+    llm = LLMService(api_key="gsk_fake_developer_key_123456")
+    llm._clients["gsk_fake_developer_key_123456"] = _RateLimitedClient()
+    svc.llm = llm
+    monkeypatch.setattr(main_mod, "research_service", svc)
+
+    # First call hits upstream Groq 429 -> must NOT swallow error; returns HTTP 429 cleanly
+    resp = client.post(
+        "/api/qa",
+        json={"question": "What is the finding?", "paper_id": "demo_p"},
+        headers={"X-Guest-Id": "gq_testbrowser123"},
+    )
+    assert resp.status_code == 429
+    body = resp.json()
+    assert body["dev_key_exhausted"] is True
+    assert body["is_daily_limit"] is True
+
+    # Subsequent guest-status check immediately reports remaining=0 (no longer falsely 12!)
+    st_resp = client.get("/api/auth/guest-status", headers={"X-Guest-Id": "gq_testbrowser123"})
+    assert st_resp.status_code == 200
+    st_body = st_resp.json()
+    assert st_body["remaining"] == 0
+    assert st_body["dev_key_exhausted"] is True

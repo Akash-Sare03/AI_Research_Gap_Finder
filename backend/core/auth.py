@@ -5,12 +5,13 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -529,82 +530,273 @@ def resolve_client_ip(request: Optional[Request]) -> str:
     return request.client.host if request.client else "unknown_client"
 
 
+def resolve_guest_request_context(request: Optional[Request], max_free_ops: int = 12) -> tuple[str, Optional[str], int]:
+    """Extract client IP key, optional sanitized browser guest ID key, and bounded client used hint."""
+    client_ip = resolve_client_ip(request)
+    ip_key = f"guest_{client_ip}"
+    gid_key: Optional[str] = None
+    used_hint = 0
+    if request:
+        raw_gid = (request.headers.get("x-guest-id") or "").strip()
+        if raw_gid and re.match(r"^[A-Za-z0-9_-]{8,64}$", raw_gid):
+            gid_key = f"guest_bid_{raw_gid}"
+        raw_hint = (request.headers.get("x-guest-used") or "").strip()
+        if raw_hint.isdigit():
+            used_hint = max(0, min(int(raw_hint), max_free_ops))
+    return ip_key, gid_key, used_hint
+
+
 class GuestQuotaTracker:
     """
-    Tracks daily usage per guest session/client IP (12 free trial operations)
-    and enforces an optional shared daily developer-key budget across all guests.
+    Tracks daily usage per guest session/client IP (12 free trial operations),
+    syncs with persisted storage across warm container restarts, and records
+    upstream Groq developer API key exhaustion cleanly so guests see real-time 0 left.
     """
 
-    def __init__(self, max_free_ops: int = 12, max_global_daily_ops: Optional[int] = None):
+    def __init__(
+        self,
+        max_free_ops: int = 12,
+        max_global_daily_ops: Optional[int] = None,
+        storage_path: Optional[Path] = None,
+    ):
         self.max_free_ops = max_free_ops
         self.max_global_daily_ops = (
             max_global_daily_ops
             if max_global_daily_ops is not None
             else int(os.getenv("MAX_GUEST_DAILY_GLOBAL_OPS", "180"))
         )
+        self._storage_path = Path(storage_path) if storage_path else None
         self._usage: Dict[str, Dict[str, Any]] = {}
-        self._global_usage: Dict[str, Any] = {"date": datetime.now().strftime("%Y-%m-%d"), "count": 0}
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self._global_usage: Dict[str, Any] = {"date": today_str, "count": 0}
+        self._dev_key_exhausted_until: float = 0.0
+        self._dev_key_exhausted_is_daily: bool = False
+        self._dev_key_exhausted_date: str = ""
+        self._dev_key_exhausted_reason: str = ""
         self._lock = threading.Lock()
+        self._load_state()
 
-    def get_status(self, client_id: str) -> Dict[str, Any]:
-        today_str = datetime.now().strftime("%Y-%m-%d")
+    @staticmethod
+    def _today_utc() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _seconds_until_next_utc_day() -> int:
+        now = datetime.now(timezone.utc)
+        tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+        return max(60, int((tomorrow - now).total_seconds()))
+
+    def _load_state(self) -> None:
+        if not self._storage_path or not self._storage_path.exists():
+            return
+        try:
+            with open(self._storage_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            today_str = self._today_utc()
+            if isinstance(data, dict):
+                g_usage = data.get("global_usage", {})
+                if isinstance(g_usage, dict) and g_usage.get("date") == today_str:
+                    self._global_usage = {"date": today_str, "count": int(g_usage.get("count", 0) or 0)}
+                raw_usage = data.get("usage", {})
+                if isinstance(raw_usage, dict):
+                    self._usage = {
+                        k: {"date": today_str, "count": int(v.get("count", 0) or 0)}
+                        for k, v in raw_usage.items()
+                        if isinstance(v, dict) and v.get("date") == today_str
+                    }
+                self._dev_key_exhausted_until = float(data.get("dev_key_exhausted_until", 0.0) or 0.0)
+                self._dev_key_exhausted_is_daily = bool(data.get("dev_key_exhausted_is_daily", False))
+                self._dev_key_exhausted_date = str(data.get("dev_key_exhausted_date", "") or "")
+                self._dev_key_exhausted_reason = str(data.get("dev_key_exhausted_reason", "") or "")
+        except Exception:
+            pass
+
+    def _save_state(self) -> None:
+        if not self._storage_path:
+            return
+        try:
+            self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+            today_str = self._today_utc()
+            pruned_usage = {
+                k: v for k, v in self._usage.items() if isinstance(v, dict) and v.get("date") == today_str
+            }
+            payload = {
+                "global_usage": self._global_usage,
+                "usage": pruned_usage,
+                "dev_key_exhausted_until": self._dev_key_exhausted_until,
+                "dev_key_exhausted_is_daily": self._dev_key_exhausted_is_daily,
+                "dev_key_exhausted_date": self._dev_key_exhausted_date,
+                "dev_key_exhausted_reason": self._dev_key_exhausted_reason,
+            }
+            tmp_path = self._storage_path.with_suffix(".tmp")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp_path, self._storage_path)
+        except Exception:
+            pass
+
+    def _active_dev_exhaustion(self, today_str: str) -> tuple[bool, bool, int, str]:
+        now = time.time()
+        if self._dev_key_exhausted_until > now:
+            if self._dev_key_exhausted_is_daily and self._dev_key_exhausted_date and self._dev_key_exhausted_date != today_str:
+                self._dev_key_exhausted_until = 0.0
+                self._dev_key_exhausted_is_daily = False
+                return False, False, 0, ""
+            return (
+                True,
+                self._dev_key_exhausted_is_daily,
+                max(1, int(self._dev_key_exhausted_until - now)),
+                self._dev_key_exhausted_reason,
+            )
+        return False, False, 0, ""
+
+    def mark_developer_key_exhausted(
+        self,
+        is_daily_limit: bool = True,
+        retry_after_seconds: Optional[float] = None,
+        reason: str = "",
+    ) -> None:
+        """Record upstream Groq limit exhaustion on the shared developer key."""
+        today_str = self._today_utc()
+        if is_daily_limit:
+            cooldown = int(retry_after_seconds) if (retry_after_seconds and retry_after_seconds > 60) else self._seconds_until_next_utc_day()
+        else:
+            cooldown = int(max(30, min(retry_after_seconds or 60, 600)))
+
         with self._lock:
-            record = self._usage.get(client_id, {"date": today_str, "count": 0})
-            user_count = record["count"] if record.get("date") == today_str else 0
+            self._dev_key_exhausted_until = time.time() + cooldown
+            self._dev_key_exhausted_is_daily = bool(is_daily_limit)
+            self._dev_key_exhausted_date = today_str
+            self._dev_key_exhausted_reason = (reason or "").strip()[:300]
+            self._save_state()
+
+    def get_status(
+        self,
+        client_id: str,
+        extra_client_id: Optional[str] = None,
+        used_hint: int = 0,
+    ) -> Dict[str, Any]:
+        today_str = self._today_utc()
+        with self._lock:
+            rec1 = self._usage.get(client_id, {"date": today_str, "count": 0})
+            c1 = rec1["count"] if rec1.get("date") == today_str else 0
+            c2 = 0
+            if extra_client_id:
+                rec2 = self._usage.get(extra_client_id, {"date": today_str, "count": 0})
+                c2 = rec2["count"] if rec2.get("date") == today_str else 0
+            hint = max(0, min(int(used_hint or 0), self.max_free_ops))
+            user_count = max(c1, c2, hint)
+            if hint > c1:
+                self._usage[client_id] = {"date": today_str, "count": user_count}
+                if extra_client_id:
+                    self._usage[extra_client_id] = {"date": today_str, "count": user_count}
+                self._save_state()
+
             g_count = self._global_usage["count"] if self._global_usage.get("date") == today_str else 0
+            dev_ex, is_daily, retry_sec, ex_reason = self._active_dev_exhaustion(today_str)
 
         user_remaining = max(0, self.max_free_ops - user_count)
         global_remaining = max(0, self.max_global_daily_ops - g_count)
-        effective_remaining = min(user_remaining, global_remaining)
+        effective_remaining = 0 if dev_ex else min(user_remaining, global_remaining)
         return {
             "used": user_count,
             "remaining": effective_remaining,
             "max": self.max_free_ops,
-            "global_remaining": global_remaining,
+            "global_remaining": 0 if dev_ex else global_remaining,
+            "dev_key_exhausted": dev_ex,
+            "is_daily_limit": is_daily,
+            "retry_after_seconds": retry_sec,
+            "exhausted_reason": ex_reason,
+            "date": today_str,
         }
 
-    def check_and_increment(self, client_id: str) -> Dict[str, Any]:
-        today_str = datetime.now().strftime("%Y-%m-%d")
+    def check_and_increment(
+        self,
+        client_id: str,
+        extra_client_id: Optional[str] = None,
+        used_hint: int = 0,
+    ) -> Dict[str, Any]:
+        today_str = self._today_utc()
         with self._lock:
             if self._global_usage.get("date") != today_str:
                 self._global_usage = {"date": today_str, "count": 0}
-            record = self._usage.get(client_id, {"date": today_str, "count": 0})
-            if record.get("date") != today_str:
-                record = {"date": today_str, "count": 0}
+
+            dev_ex, is_daily, retry_sec, ex_reason = self._active_dev_exhaustion(today_str)
+
+            rec1 = self._usage.get(client_id, {"date": today_str, "count": 0})
+            c1 = rec1["count"] if rec1.get("date") == today_str else 0
+            c2 = 0
+            if extra_client_id:
+                rec2 = self._usage.get(extra_client_id, {"date": today_str, "count": 0})
+                c2 = rec2["count"] if rec2.get("date") == today_str else 0
+            hint = max(0, min(int(used_hint or 0), self.max_free_ops))
+            current_count = max(c1, c2, hint)
+
+            if dev_ex:
+                return {
+                    "allowed": False,
+                    "reason": "dev_key_daily_exhausted" if is_daily else "dev_key_rate_limited",
+                    "used": current_count,
+                    "remaining": 0,
+                    "max": self.max_free_ops,
+                    "dev_key_exhausted": True,
+                    "is_daily_limit": is_daily,
+                    "retry_after_seconds": retry_sec,
+                    "exhausted_reason": ex_reason,
+                }
 
             if self._global_usage["count"] >= self.max_global_daily_ops:
                 return {
                     "allowed": False,
                     "reason": "global_pool_exhausted",
-                    "used": record["count"],
+                    "used": current_count,
                     "remaining": 0,
                     "max": self.max_free_ops,
+                    "dev_key_exhausted": False,
+                    "is_daily_limit": True,
+                    "retry_after_seconds": self._seconds_until_next_utc_day(),
                 }
 
-            if record["count"] >= self.max_free_ops:
+            if current_count >= self.max_free_ops:
+                self._usage[client_id] = {"date": today_str, "count": current_count}
+                if extra_client_id:
+                    self._usage[extra_client_id] = {"date": today_str, "count": current_count}
+                self._save_state()
                 return {
                     "allowed": False,
                     "reason": "user_trial_exhausted",
-                    "used": record["count"],
+                    "used": current_count,
                     "remaining": 0,
                     "max": self.max_free_ops,
+                    "dev_key_exhausted": False,
+                    "is_daily_limit": True,
+                    "retry_after_seconds": self._seconds_until_next_utc_day(),
                 }
 
-            record["count"] += 1
-            self._usage[client_id] = record
+            new_count = current_count + 1
+            self._usage[client_id] = {"date": today_str, "count": new_count}
+            if extra_client_id:
+                self._usage[extra_client_id] = {"date": today_str, "count": new_count}
             self._global_usage["count"] += 1
-            user_rem = max(0, self.max_free_ops - record["count"])
+            self._save_state()
+            user_rem = max(0, self.max_free_ops - new_count)
             global_rem = max(0, self.max_global_daily_ops - self._global_usage["count"])
             return {
                 "allowed": True,
                 "reason": "",
-                "used": record["count"],
+                "used": new_count,
                 "remaining": min(user_rem, global_rem),
                 "max": self.max_free_ops,
+                "dev_key_exhausted": False,
+                "is_daily_limit": False,
+                "retry_after_seconds": 0,
             }
 
 
-guest_quota = GuestQuotaTracker(max_free_ops=12)
+guest_quota = GuestQuotaTracker(
+    max_free_ops=12,
+    storage_path=Path(Config.DATA_DIR) / "guest_quota.json",
+)
 
 
 def get_user_llm_key(request: Request, authorization: Optional[str] = Header(None)) -> Optional[str]:
@@ -635,28 +827,43 @@ def get_user_llm_key(request: Request, authorization: Optional[str] = Header(Non
         )
 
     # Guest or logged-in user without personal key: check 12-trial & shared daily budget
-    client_ip = resolve_client_ip(request)
-    client_id = user_data["email"] if user_data else f"guest_{client_ip}"
+    ip_key, gid_key, used_hint = resolve_guest_request_context(request, max_free_ops=guest_quota.max_free_ops)
+    client_id = user_data["email"] if user_data else ip_key
+    extra_id = None if user_data else gid_key
 
-    quota_res = guest_quota.check_and_increment(client_id)
+    quota_res = guest_quota.check_and_increment(client_id, extra_client_id=extra_id, used_hint=0 if user_data else used_hint)
     if not quota_res["allowed"]:
+        reason = quota_res.get("reason", "")
         audit_logger.log_event(
             event_type="guest_quota_exceeded",
             outcome="blocked",
             severity="low",
             user_id=user_data["email"] if user_data else "guest",
-            details={"reason": quota_res.get("reason", "")},
+            details={"reason": reason},
         )
-        if quota_res.get("reason") == "global_pool_exhausted":
+        if reason in ("dev_key_daily_exhausted", "global_pool_exhausted"):
             detail_msg = (
-                "Today's shared free guest preview quota has expired due to high traffic. "
-                "Please sign in with your email/Gmail and enter your own free Groq API key (takes 30 seconds at console.groq.com) for unlimited analysis!"
+                "Today's free Groq API preview limit has been reached. "
+                "Please sign in with your email/Gmail and add your own free Groq API key (from console.groq.com) for unlimited analysis, or try the free preview again tomorrow!"
+            )
+        elif reason == "dev_key_rate_limited":
+            wait_s = int(quota_res.get("retry_after_seconds") or 60)
+            detail_msg = (
+                f"The shared free preview API is temporarily busy (rate limit). Please wait ~{wait_s}s and retry, "
+                "or sign in and add your own free Groq API key!"
             )
         else:
             detail_msg = (
                 "You have used your 12 free guest preview operations for today using the developer API key. "
-                "To continue with unlimited research analysis, please sign in or register with your email/Gmail and add your own free Groq API key!"
+                "Please sign in or register with your email/Gmail and add your own free Groq API key, or come back tomorrow for a fresh free preview!"
             )
-        raise HTTPException(status_code=429, detail=detail_msg)
+        raise HTTPException(
+            status_code=429,
+            detail=detail_msg,
+            headers={
+                "X-Dev-Key-Exhausted": "true" if quota_res.get("dev_key_exhausted") else "false",
+                "X-Quota-Reason": reason,
+            },
+        )
 
     return developer_key

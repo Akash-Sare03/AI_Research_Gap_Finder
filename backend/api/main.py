@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..core.config import Config
+from ..core.llm import GroqRateLimitError
 from ..core.auth import (
     user_store,
     create_session_token,
@@ -27,6 +28,7 @@ from ..core.auth import (
     get_user_llm_key,
     verify_google_id_token,
     resolve_client_ip,
+    resolve_guest_request_context,
     guest_quota,
 )
 from ..services.research_service import research_service
@@ -125,6 +127,27 @@ async def value_error_handler(request: Request, exc: ValueError):
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
         content={"status": "error", "error_code": "VALIDATION_ERROR", "detail": str(exc)},
+    )
+
+
+@app.exception_handler(GroqRateLimitError)
+async def groq_rate_limit_handler(request: Request, exc: GroqRateLimitError):
+    headers = {}
+    if exc.retry_after_seconds:
+        headers["Retry-After"] = str(max(1, int(exc.retry_after_seconds)))
+    if exc.is_developer_key:
+        headers["X-Dev-Key-Exhausted"] = "true"
+    return JSONResponse(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers=headers,
+        content={
+            "status": "error",
+            "error_code": "GROQ_DAILY_LIMIT_EXHAUSTED" if exc.is_daily_limit else "RATE_LIMIT_EXCEEDED",
+            "detail": str(exc),
+            "dev_key_exhausted": bool(exc.is_developer_key),
+            "is_daily_limit": bool(exc.is_daily_limit),
+            "retry_after_seconds": exc.retry_after_seconds,
+        },
     )
 
 
@@ -368,20 +391,33 @@ def session_keepalive(
 
 @app.get("/api/auth/guest-status")
 def get_guest_status(request: Request, user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)):
-    """Check remaining free preview operations for guest mode (real proxy IP aware)."""
+    """Check remaining free preview operations for guest mode (real IP + browser quota sync + upstream status)."""
     max_ops = getattr(guest_quota, "max_free_ops", 12)
     if user and user.get("has_api_key"):
-        return {"is_unlimited": True, "remaining": "unlimited", "used": 0, "max": max_ops}
+        return {
+            "is_unlimited": True,
+            "remaining": "unlimited",
+            "used": 0,
+            "max": max_ops,
+            "dev_key_exhausted": False,
+            "is_daily_limit": False,
+        }
 
-    client_ip = resolve_client_ip(request)
-    client_id = user["email"] if user else f"guest_{client_ip}"
-    st = guest_quota.get_status(client_id)
+    ip_key, gid_key, used_hint = resolve_guest_request_context(request, max_free_ops=max_ops)
+    client_id = user["email"] if user else ip_key
+    extra_id = None if user else gid_key
+    st = guest_quota.get_status(client_id, extra_client_id=extra_id, used_hint=0 if user else used_hint)
     return {
         "is_unlimited": False,
         "remaining": st["remaining"],
         "used": st["used"],
         "max": st["max"],
         "global_remaining": st["global_remaining"],
+        "dev_key_exhausted": st.get("dev_key_exhausted", False),
+        "is_daily_limit": st.get("is_daily_limit", False),
+        "retry_after_seconds": st.get("retry_after_seconds", 0),
+        "exhausted_reason": st.get("exhausted_reason", ""),
+        "date": st.get("date", ""),
     }
 
 @app.post("/api/auth/verify-key")
