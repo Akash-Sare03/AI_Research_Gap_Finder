@@ -1030,11 +1030,15 @@ Domain: {detected_domain}
         metadata = owned_chunks[0].get("metadata", {}) if owned_chunks else {}
         title = metadata.get("title", pid)
 
-        domain = self.novel_discovery.detect_domain(full_text, title)
-        comparison_res = self.online_comparator.find_similar_research(
-            title, full_text[:1500], domain=domain, api_key=api_key
-        )
-        similar_papers = comparison_res.get("similar_papers", [])
+        domain = self.novel_discovery.detect_domain(full_text, title, api_key=api_key)
+        cached_comp = self._comparisons.get(mkey) or self._read_disk_cache("comparison", pid, user_id=user_scope)
+        if cached_comp and isinstance(cached_comp, dict) and cached_comp.get("similar_papers"):
+            similar_papers = cached_comp.get("similar_papers", [])
+        else:
+            comparison_res = self.online_comparator.find_similar_research(
+                title, full_text[:1500], domain=domain, api_key=api_key, include_llm_analysis=False
+            )
+            similar_papers = comparison_res.get("similar_papers", [])
 
         external_context = ""
         if similar_papers:
@@ -1106,7 +1110,7 @@ Domain: {detected_domain}
         if not substantive_chunks:
             substantive_chunks = raw_docs
 
-        domain = self.novel_discovery.detect_domain(" ".join(substantive_chunks[:6]), paper_title)
+        domain = self.novel_discovery.detect_domain(" ".join(substantive_chunks[:6]), paper_title, api_key=api_key)
 
         discovery_res = self.autonomous_discovery_engine.run_discovery_pipeline(
             paper_id=pid,

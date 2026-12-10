@@ -464,14 +464,32 @@ function initNetworkMonitor() {
 // Authenticated API Fetch Wrapper with Global Error Handling & Guest Limits
 // -----------------------------------------------------------------------------
 async function parseJsonSafely(res) {
-  const rawText = await res.text();
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch (e) {
+    return { _nonJson: true, detail: 'Temporary network interruption while reading server response.' };
+  }
   if (!rawText) return {};
   try {
     return JSON.parse(rawText);
   } catch (e) {
+    const trimmed = rawText.trim();
+    if (res.status === 504 || /FUNCTION_INVOCATION_TIMEOUT|timed out|gateway/i.test(trimmed)) {
+      return {
+        _nonJson: true,
+        detail: 'Server took longer than 60s on a heavy LLM pass. Click Retry to continue.',
+      };
+    }
+    if (/^an error occurred|^<!doctype|^<html/i.test(trimmed) || res.status >= 500) {
+      return {
+        _nonJson: true,
+        detail: `Temporary serverless gateway error (HTTP ${res.status || 500}). Please click Retry.`,
+      };
+    }
     return {
       _nonJson: true,
-      detail: rawText.slice(0, 220),
+      detail: trimmed.slice(0, 180),
     };
   }
 }
@@ -896,7 +914,7 @@ async function executeGoogleBackendAuth(email, name = '', picture = '', credenti
       })
     });
 
-    const data = await res.json();
+    const data = await parseJsonSafely(res);
     if (!res.ok) throw new Error(data.detail || 'Google sign-in failed');
 
     state.authToken = data.token;
@@ -978,7 +996,7 @@ function initRealAuthUI() {
           body: JSON.stringify({ email, password })
         });
 
-        const data = await res.json();
+        const data = await parseJsonSafely(res);
         if (!res.ok) throw new Error(data.detail || 'Sign in failed');
 
         state.authToken = data.token;
@@ -1025,7 +1043,7 @@ function initRealAuthUI() {
           body: JSON.stringify({ name, email, password })
         });
 
-        const data = await res.json();
+        const data = await parseJsonSafely(res);
         if (!res.ok) throw new Error(data.detail || 'Registration failed');
 
         state.authToken = data.token;
@@ -1082,7 +1100,7 @@ function initRealAuthUI() {
           body: JSON.stringify({ api_key: apiKey })
         });
 
-        const data = await res.json();
+        const data = await parseJsonSafely(res);
         if (!res.ok) throw new Error(data.detail || 'Invalid Groq API Key');
 
         if (state.user) {
@@ -1616,7 +1634,8 @@ async function fetchPapers() {
     const res = await authFetch(`${API_BASE}/api/papers`);
     if (!res.ok) return;
 
-    const data = await res.json();
+    const data = await parseJsonSafely(res);
+    if (data._nonJson) return;
     state.papers = data.papers || [];
 
     elements.paperCountText.textContent = state.papers.length;
@@ -1928,7 +1947,7 @@ async function deletePaper(paperId) {
       await fetchPapers();
       switchTab(state.activeTab);
     } else {
-      const err = await res.json();
+      const err = await parseJsonSafely(res);
       showToast(err.detail || 'Delete failed', 'error');
     }
   } catch (err) {
@@ -2228,13 +2247,24 @@ async function fetchPaperSimplifiedSummary(paperId) {
   elements.simpleSummaryContainer.innerHTML = renderSkeletonCards(3);
 
   try {
-    const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/simplified-summary`);
-    const data = await res.json();
+    let res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/simplified-summary`);
+    if (res.status === 404 && state.user && state.user.email) {
+      const rehydrated = await rehydrateSinglePaperIfMissing(paperId);
+      if (rehydrated) {
+        await fetchPapers();
+        res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/simplified-summary`);
+      }
+    }
+    const data = await parseJsonSafely(res);
 
-    if (!res.ok) {
+    if (!res.ok || data._nonJson) {
+      const errTxt = data.detail || data.error || `Error (${res.status})`;
       elements.simpleSummaryContainer.innerHTML = `
         <div style="padding: 24px; color: #ef4444; text-align: center;">
-          Failed to load summary: ${data.detail || data.error}
+          <div>Failed to load summary: ${escapeHtml(errTxt)}</div>
+          <button type="button" class="btn btn-subtle" style="margin-top: 12px;" onclick="fetchPaperSimplifiedSummary('${escapeHtml(paperId)}')">
+            <i class="fa-solid fa-rotate-right"></i> Retry Summary
+          </button>
         </div>
       `;
       return;
@@ -2247,7 +2277,10 @@ async function fetchPaperSimplifiedSummary(paperId) {
   } catch (err) {
     elements.simpleSummaryContainer.innerHTML = `
       <div style="padding: 24px; color: #ef4444; text-align: center;">
-        Summary request notice: ${err.message}
+        <div>Summary request notice: ${escapeHtml(err.message)}</div>
+        <button type="button" class="btn btn-subtle" style="margin-top: 12px;" onclick="fetchPaperSimplifiedSummary('${escapeHtml(paperId)}')">
+          <i class="fa-solid fa-rotate-right"></i> Retry Summary
+        </button>
       </div>
     `;
   }
@@ -2344,11 +2377,30 @@ async function fetchPaperNovelDiscovery(paperId) {
   elements.insightsContainer.innerHTML = renderSkeletonCards(3);
 
   try {
-    const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/novel-discovery`);
-    const data = await res.json();
+    let res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/novel-discovery`, {
+      timeoutMs: Math.max(((state.requestTimeoutSec || 60) + 20) * 1000, 75000)
+    });
+    if (res.status === 404 && state.user && state.user.email) {
+      const rehydrated = await rehydrateSinglePaperIfMissing(paperId);
+      if (rehydrated) {
+        await fetchPapers();
+        res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/novel-discovery`, {
+          timeoutMs: Math.max(((state.requestTimeoutSec || 60) + 20) * 1000, 75000)
+        });
+      }
+    }
+    const data = await parseJsonSafely(res);
 
-    if (!res.ok) {
-      elements.insightsContainer.innerHTML = `<div style="padding: 24px; color: #ef4444; text-align: center;">Failed to load insights: ${data.detail || data.error}</div>`;
+    if (!res.ok || data._nonJson) {
+      const errTxt = data.detail || data.error || `Error (${res.status})`;
+      elements.insightsContainer.innerHTML = `
+        <div style="padding: 24px; color: #ef4444; text-align: center;">
+          <div>Failed to load insights: ${escapeHtml(errTxt)}</div>
+          <button type="button" class="btn btn-subtle" style="margin-top: 12px;" onclick="fetchPaperNovelDiscovery('${escapeHtml(paperId)}')">
+            <i class="fa-solid fa-rotate-right"></i> Retry Novel Insights
+          </button>
+        </div>
+      `;
       return;
     }
 
@@ -2357,7 +2409,14 @@ async function fetchPaperNovelDiscovery(paperId) {
     renderNovelDiscoveries(data.discovery);
     fetchGuestQuota();
   } catch (err) {
-    elements.insightsContainer.innerHTML = `<div style="padding: 24px; color: #ef4444; text-align: center;">Request error: ${err.message}</div>`;
+    elements.insightsContainer.innerHTML = `
+      <div style="padding: 24px; color: #ef4444; text-align: center;">
+        <div>Novel Insights notice: ${escapeHtml(err.message)}</div>
+        <button type="button" class="btn btn-subtle" style="margin-top: 12px;" onclick="fetchPaperNovelDiscovery('${escapeHtml(paperId)}')">
+          <i class="fa-solid fa-rotate-right"></i> Retry Novel Insights
+        </button>
+      </div>
+    `;
   }
 }
 
@@ -2488,18 +2547,20 @@ function initTabs() {
       elements.compareContainer.innerHTML = renderSkeletonCards(2);
 
       try {
-        const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(state.activePaper)}/compare`);
-        const data = await res.json();
-        if (res.ok) {
+        const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(state.activePaper)}/compare`, {
+          timeoutMs: Math.max(((state.requestTimeoutSec || 60) + 20) * 1000, 75000)
+        });
+        const data = await parseJsonSafely(res);
+        if (res.ok && !data._nonJson) {
           if (!paperDataCache[state.activePaper]) paperDataCache[state.activePaper] = {};
           paperDataCache[state.activePaper].comparison = data.comparison;
           renderCompareData(state.activePaper);
           fetchGuestQuota();
         } else {
-          elements.compareContainer.innerHTML = `<div style="padding: 24px; color: #ef4444; text-align: center;">Comparison failed: ${data.detail || data.error}</div>`;
+          elements.compareContainer.innerHTML = `<div style="padding: 24px; color: #ef4444; text-align: center;">Comparison failed: ${escapeHtml(data.detail || data.error || 'Error')}</div>`;
         }
       } catch (err) {
-        elements.compareContainer.innerHTML = `<div style="padding: 24px; color: #ef4444; text-align: center;">Error: ${err.message}</div>`;
+        elements.compareContainer.innerHTML = `<div style="padding: 24px; color: #ef4444; text-align: center;">Error: ${escapeHtml(err.message)}</div>`;
       } finally {
         elements.searchOnlineBtn.disabled = false;
         elements.searchOnlineBtn.innerHTML = '<i data-lucide="search" style="width: 13px; height: 13px;"></i> Search Online Papers';
@@ -2577,9 +2638,11 @@ async function renderCompareData(paperId) {
   if (!paperDataCache[paperId] || !paperDataCache[paperId].comparison) {
     elements.compareContainer.innerHTML = renderSkeletonCards(2);
     try {
-      const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/compare`);
-      const data = await res.json();
-      if (res.ok) {
+      const res = await authFetch(`${API_BASE}/api/papers/${encodeURIComponent(paperId)}/compare`, {
+        timeoutMs: Math.max(((state.requestTimeoutSec || 60) + 20) * 1000, 75000)
+      });
+      const data = await parseJsonSafely(res);
+      if (res.ok && !data._nonJson) {
         if (!paperDataCache[paperId]) paperDataCache[paperId] = {};
         paperDataCache[paperId].comparison = data.comparison;
       }
@@ -2774,17 +2837,54 @@ async function fetchAutonomousAgentDiscovery(paperId, forceReload = false) {
   }
 
   const heroTitle = document.getElementById('heroDiscoveryTitle');
-  if (heroTitle) heroTitle.innerHTML = '<i class="fa-solid fa-atom fa-spin" style="margin-right: 6px;"></i> 5 AI Agents Assembling Scientific Discovery...';
+  const startMs = Date.now();
+  const stageLabels = [
+    'Agent 1/5 (Concept Mapper): Mapping solved boundaries...',
+    'Agent 2/5 (Idea Theorist): Building combinatorial leaps...',
+    'Agent 3/5 (Peer Referee): Checking overlap & flaws...',
+    'Agent 4/5 (Self-Correction): Hardening mechanisms...',
+    'Agent 5/5 (Blueprint Architect): Finalizing roadmap...'
+  ];
+  if (heroTitle) {
+    heroTitle.innerHTML = `<i class="fa-solid fa-atom fa-spin" style="margin-right: 6px;"></i> ${stageLabels[0]} (0s)`;
+  }
+  const progressInterval = setInterval(() => {
+    const sec = Math.floor((Date.now() - startMs) / 1000);
+    const stageIdx = Math.min(stageLabels.length - 1, Math.floor(sec / 5));
+    if (heroTitle) {
+      heroTitle.innerHTML = `<i class="fa-solid fa-atom fa-spin" style="margin-right: 6px;"></i> ${stageLabels[stageIdx]} (${sec}s)`;
+    }
+  }, 1000);
   
   try {
     const url = forceReload
       ? `${API_BASE}/api/papers/${encodeURIComponent(paperId)}/autonomous-discovery?force_reload=true`
       : `${API_BASE}/api/papers/${encodeURIComponent(paperId)}/autonomous-discovery`;
-    const res = await authFetch(url);
-    const data = await res.json();
+    const agentTimeoutMs = Math.max(((state.requestTimeoutSec || 60) + 25) * 1000, 80000);
+    let res = await authFetch(url, { timeoutMs: agentTimeoutMs });
+    if (res.status === 404 && state.user && state.user.email) {
+      const rehydrated = await rehydrateSinglePaperIfMissing(paperId);
+      if (rehydrated) {
+        await fetchPapers();
+        res = await authFetch(url, { timeoutMs: agentTimeoutMs });
+      }
+    }
+    const data = await parseJsonSafely(res);
+    clearInterval(progressInterval);
 
-    if (!res.ok) {
-      if (heroTitle) heroTitle.textContent = `Discovery failed: ${data.detail || data.error || 'Error'}`;
+    if (!res.ok || data._nonJson) {
+      const errMsg = data.detail || data.error || `Error (${res.status})`;
+      if (heroTitle) heroTitle.textContent = `Discovery notice: ${errMsg}`;
+      if (elements.verifiedDiscoveryContainer) {
+        elements.verifiedDiscoveryContainer.innerHTML = `
+          <div style="padding: 24px; color: #ef4444; text-align: center;">
+            <div>Autonomous Discovery could not finish: ${escapeHtml(errMsg)}</div>
+            <button type="button" class="btn btn-subtle" style="margin-top: 12px;" onclick="fetchAutonomousAgentDiscovery('${escapeHtml(paperId)}', true)">
+              <i class="fa-solid fa-rotate-right"></i> Retry 5-Agent Discovery
+            </button>
+          </div>
+        `;
+      }
       return;
     }
 
@@ -2794,7 +2894,18 @@ async function fetchAutonomousAgentDiscovery(paperId, forceReload = false) {
     renderAutonomousVisualDashboard(data);
     fetchGuestQuota();
   } catch (err) {
-    if (heroTitle) heroTitle.textContent = `Request error: ${err.message}`;
+    clearInterval(progressInterval);
+    if (heroTitle) heroTitle.textContent = `Discovery notice: ${err.message}`;
+    if (elements.verifiedDiscoveryContainer) {
+      elements.verifiedDiscoveryContainer.innerHTML = `
+        <div style="padding: 24px; color: #ef4444; text-align: center;">
+          <div>Autonomous Discovery notice: ${escapeHtml(err.message)}</div>
+          <button type="button" class="btn btn-subtle" style="margin-top: 12px;" onclick="fetchAutonomousAgentDiscovery('${escapeHtml(paperId)}', true)">
+            <i class="fa-solid fa-rotate-right"></i> Retry 5-Agent Discovery
+          </button>
+        </div>
+      `;
+    }
   }
 }
 

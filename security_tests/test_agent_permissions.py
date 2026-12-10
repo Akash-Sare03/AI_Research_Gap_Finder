@@ -153,3 +153,61 @@ def test_combinatorial_discovery_engine_pipeline_and_pivot(monkeypatch):
     assert "what_paper_missed" in res["verified_discovery"]
     assert "combinatorial_lineage" in res["verified_discovery"]
     assert "domain_specific_breakthrough_insight" in res["verified_discovery"]
+
+
+def test_autonomous_discovery_degrades_gracefully_on_step_timeout_without_crashing(monkeypatch):
+    import json
+    from backend.analysis.autonomous_discovery_engine import AutonomousDiscoveryEngine
+
+    engine = AutonomousDiscoveryEngine()
+    calls = {"n": 0}
+
+    def _timeout_after_agent2(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps({
+                "nodes": [{"id": "n1", "label": "Core Concept", "type": "Model"}],
+                "edges": [],
+                "core_axiom": "Static axiom.",
+                "already_solved_in_paper": ["Baseline method"],
+                "implicit_assumptions": ["Stationary noise"],
+                "structural_contradictions": ["Bias vs variance"],
+                "unexplored_dimensions": ["Causal invariance"],
+            })
+        raise TimeoutError("Simulated LLM step timeout under serverless budget")
+
+    monkeypatch.setattr(engine.llm, "generate", _timeout_after_agent2)
+    res = engine.run_discovery_pipeline(
+        paper_id="timeout_resilient",
+        title="Resilience Study",
+        domain="Physics",
+        text_chunks=["Chunk 1: Stationary noise assumptions."],
+        user_id="researcher@example.com",
+    )
+    assert res["status"] == "success"
+    assert res["verified_discovery"]["discovery_name"]
+    assert len(res["flowchart_steps"]) == 5
+
+
+def test_online_comparator_fast_mode_uses_zero_llm_calls(monkeypatch):
+    from backend.analysis.online_comparator import OnlineComparator
+
+    comp = OnlineComparator()
+    llm_calls = {"count": 0}
+
+    def _forbid_llm(*args, **kwargs):
+        llm_calls["count"] += 1
+        raise AssertionError("LLM must not be called in fast mode for Novel Insights")
+
+    monkeypatch.setattr(comp.llm, "generate", _forbid_llm)
+    monkeypatch.setattr(
+        comp.external_researcher,
+        "search_external",
+        lambda q, domain="": [
+            {"title": "Study A", "url": "https://arxiv.org/abs/2501.00001", "snippet": "Snippet A", "source": "arxiv"}
+        ],
+    )
+    out = comp.find_similar_research("My Paper", "Text body", domain="AI / Machine Learning", include_llm_analysis=False)
+    assert llm_calls["count"] == 0
+    assert out["total_found"] == 1
+    assert out["similar_papers"][0]["title"] == "Study A"

@@ -212,20 +212,25 @@ class AgentSecurityController:
         """Execute an agent step with strict wall-clock timeout and safe error handling."""
         timeout = timeout_seconds or security_config.AGENT_PER_STEP_TIMEOUT_SECONDS
         start = time.time()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(func, *args, **kwargs)
-            try:
-                result = future.result(timeout=timeout)
-                return result
-            except FuturesTimeoutError:
-                audit_logger.log_event(
-                    event_type="agent_execution_timeout",
-                    outcome="aborted",
-                    severity="high",
-                    user_id=user_id,
-                    details={"agent": agent_name, "timeout_sec": timeout, "elapsed_sec": round(time.time() - start, 2)},
-                )
-                raise TimeoutError(f"Agent '{agent_name}' exceeded execution timeout of {timeout}s.")
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(func, *args, **kwargs)
+        try:
+            result = future.result(timeout=timeout)
+            pool.shutdown(wait=False)
+            return result
+        except FuturesTimeoutError:
+            pool.shutdown(wait=False, cancel_futures=True)
+            audit_logger.log_event(
+                event_type="agent_execution_timeout",
+                outcome="aborted",
+                severity="high",
+                user_id=user_id,
+                details={"agent": agent_name, "timeout_sec": timeout, "elapsed_sec": round(time.time() - start, 2)},
+            )
+            raise TimeoutError(f"Agent '{agent_name}' exceeded execution timeout of {timeout}s.")
+        except Exception:
+            pool.shutdown(wait=False)
+            raise
 
 
 agent_security = AgentSecurityController()

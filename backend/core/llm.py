@@ -111,6 +111,7 @@ class LLMService:
         max_tokens: Optional[int] = None,
         user_scope: Optional[str] = None,
         user_id: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> str:
         """Generate response from the Transformer model with budget, output cap, and security framing."""
         active_key = (
@@ -153,13 +154,20 @@ class LLMService:
         )
 
         client = self.get_client(active_key)
+        active_client = (
+            client.with_options(timeout=float(timeout_seconds))
+            if (timeout_seconds is not None and hasattr(client, "with_options"))
+            else client
+        )
         models_to_try = [self.model_name] + [m for m in self.MODELS if m != self.model_name]
+        if timeout_seconds is not None and float(timeout_seconds) <= 25.0:
+            models_to_try = models_to_try[:2]
         last_error = None
         saw_rate_limit_err: Optional[str] = None
 
         for model in models_to_try:
             try:
-                chat_completion = client.chat.completions.create(
+                chat_completion = active_client.chat.completions.create(
                     messages=[
                         {"role": "system", "content": system_instruction},
                         {"role": "user", "content": prompt},
@@ -183,15 +191,15 @@ class LLMService:
                     continue
                 continue
 
-        # Try LangChain fallback only if no 429 rate-limit exhausted all direct Groq models
-        if not saw_rate_limit_err:
+        # Try LangChain fallback only if no 429 rate-limit occurred and pipeline isn't under tight budget
+        if not saw_rate_limit_err and (timeout_seconds is None or float(timeout_seconds) > 25.0):
             try:
                 lc_llm = ChatGroq(
                     groq_api_key=active_key,
                     model_name="qwen/qwen3.8-27b",
                     temperature=temperature,
                     max_tokens=effective_max_tokens,
-                    timeout=security_config.LLM_TIMEOUT_SECONDS,
+                    timeout=float(timeout_seconds or security_config.LLM_TIMEOUT_SECONDS),
                 )
                 messages = [
                     SystemMessage(content=system_instruction),

@@ -20,7 +20,7 @@ class NovelDiscovery:
     def __init__(self):
         self.llm = LLMService()
     
-    def detect_domain(self, text: str, title: str) -> str:
+    def detect_domain(self, text: str, title: str = "", api_key: Optional[str] = None) -> str:
         """Accurately detect the scientific domain using word-boundary heuristics (prevents PMFBY/coverage->RAG drift)."""
         combined_text = (title + " " + (text or "")[:5000]).lower()
 
@@ -88,9 +88,13 @@ class NovelDiscovery:
                 "Biology & Medicine, Physics & Engineering):\n"
                 f"Title: {title}\nText: {safe_excerpt}\nDomain:"
             )
-            res = self.llm.generate(classify_prompt, temperature=0.1).strip()
+            res = self.llm.generate(
+                classify_prompt, temperature=0.1, api_key=api_key, max_tokens=32, timeout_seconds=12.0
+            ).strip()
             detected = res.split("\n")[0].replace("Domain:", "").strip()
             return detected or "General Academic Research"
+        except GroqRateLimitError:
+            raise
         except Exception:
             return "General Academic Research"
 
@@ -131,7 +135,7 @@ class NovelDiscovery:
         """
         metadata = metadata or {}
         title = metadata.get("title", paper_id)
-        active_domain = domain or self.detect_domain(full_text, title)
+        active_domain = domain or self.detect_domain(full_text, title, api_key=api_key)
         domain_guidelines = self._get_domain_guidelines(active_domain)
         
         safe_external = prompt_injection_detector.frame_untrusted_context(
@@ -143,7 +147,7 @@ class NovelDiscovery:
         )
         safe_excerpt = prompt_injection_detector.frame_untrusted_context(
             prompt_injection_detector.sanitize_untrusted_content(
-                full_text[:12000],
+                full_text[:8500],
                 source_label="novel_paper_excerpt",
             ).sanitized_text,
             tag="untrusted_document_data",
@@ -229,7 +233,13 @@ Generate 5 distinct categories of 'New to the World' discoveries. Format STRICTL
 **Actionable Blueprint:** [Hybrid algorithmic architecture specification]
 """
         try:
-            raw_response = self.llm.generate(prompt, temperature=0.35, api_key=api_key)
+            raw_response = self.llm.generate(
+                prompt,
+                temperature=0.35,
+                api_key=api_key,
+                max_tokens=1800,
+                timeout_seconds=35.0,
+            )
             val_out = output_guard.validate_llm_response(raw_response, detected_domain=active_domain)
             clean_resp = val_out.sanitized_text if not val_out.abstained else ""
             if clean_resp and not output_guard.check_domain_consistency(full_text[:4000], clean_resp, active_domain):
