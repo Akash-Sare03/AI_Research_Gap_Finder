@@ -56,28 +56,28 @@ AGENT_POLICY_MATRIX: Dict[str, AgentRolePolicy] = {
     # 5-Agent AutonomousDiscoveryEngine roles
     "ConceptMapper": AgentRolePolicy(
         agent_name="ConceptMapper",
-        allowed_operations={"extract_ontology", "llm_generate"},
-        allowed_tools={"llm_reasoning"},
+        allowed_operations={"extract_ontology", "extract_evidence", "map_literature", "llm_generate"},
+        allowed_tools={"llm_reasoning", "quantitative_engine", "evidence_verifier"},
     ),
     "IdeaTheorist": AgentRolePolicy(
         agent_name="IdeaTheorist",
-        allowed_operations={"propose_hypothesis", "llm_generate"},
+        allowed_operations={"propose_hypothesis", "deduplicate_hypotheses", "llm_generate"},
         allowed_tools={"llm_reasoning"},
     ),
     "PeerReferee": AgentRolePolicy(
         agent_name="PeerReferee",
-        allowed_operations={"adversarial_critique", "llm_generate"},
-        allowed_tools={"llm_reasoning"},
+        allowed_operations={"adversarial_critique", "reevaluate_critique", "llm_generate"},
+        allowed_tools={"llm_reasoning", "evidence_verifier"},
     ),
     "SelfCorrectionLead": AgentRolePolicy(
         agent_name="SelfCorrectionLead",
-        allowed_operations={"refine_hypothesis", "llm_generate"},
+        allowed_operations={"refine_hypothesis", "revise_hypothesis", "llm_generate"},
         allowed_tools={"llm_reasoning"},
     ),
     "BlueprintArchitect": AgentRolePolicy(
         agent_name="BlueprintArchitect",
         allowed_operations={"synthesize_blueprint", "llm_generate"},
-        allowed_tools={"llm_reasoning"},
+        allowed_tools={"llm_reasoning", "evidence_verifier"},
     ),
 }
 

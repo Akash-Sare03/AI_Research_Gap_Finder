@@ -41,6 +41,8 @@ class ResearchState(TypedDict):
     retrieved_chunks: List[Dict[str, Any]]
     paper_analysis: List[Dict[str, Any]]
     gaps: List[Dict[str, Any]]
+    rejected_gaps: List[Dict[str, Any]]
+    agent_disagreements: List[Dict[str, Any]]
     response: str
     iteration: int
     needs_web_search: bool
@@ -309,6 +311,31 @@ class ResearchAgent:
         critique = self.llm.generate(prompt, temperature=0.1, api_key=state.get("api_key"))
         state["critique"] = agent_security.sanitize_inter_agent_payload(critique, "critic", user_id=user_id)
 
+        # Reject gaps that have insufficient paper evidence and preserve explicit disagreements
+        accepted_gaps: List[Dict[str, Any]] = []
+        rejected_gaps = list(state.get("rejected_gaps", []))
+        disagreements = list(state.get("agent_disagreements", []))
+        for g in state.get("gaps", []):
+            has_ev = bool(g.get("evidence"))
+            if not has_ev and g.get("confidence", "low") == "low":
+                rejected_gaps.append({
+                    "description": g.get("description", ""),
+                    "category": g.get("category", "General"),
+                    "rejection_reason": "Unsupported by retrieved paper chunks.",
+                })
+            else:
+                accepted_gaps.append(g)
+        state["gaps"] = accepted_gaps
+        state["rejected_gaps"] = rejected_gaps
+        if "unsupported" in critique.lower() or "not enough evidence" in critique.lower():
+            disagreements.append({
+                "stage": f"critic_round_{state.get('iteration', 0)}",
+                "challenger": "critic",
+                "target": "detect_gaps",
+                "note": state["critique"][:300],
+            })
+        state["agent_disagreements"] = disagreements
+
         max_loops = min(3, security_config.MAX_AGENT_STEPS)
         if "not enough evidence" in critique.lower() and state["iteration"] < max_loops:
             state["needs_web_search"] = True
@@ -425,6 +452,8 @@ class ResearchAgent:
             "retrieved_chunks": [],
             "paper_analysis": [],
             "gaps": [],
+            "rejected_gaps": [],
+            "agent_disagreements": [],
             "response": "",
             "iteration": 0,
             "needs_web_search": False,
@@ -447,6 +476,8 @@ class ResearchAgent:
                 "query": query,
                 "response": f"Analysis paused safely: {str(e)}",
                 "gaps": [],
+                "rejected_gaps": [],
+                "agent_disagreements": [],
                 "paper_analysis": [],
                 "citations": [],
                 "total_papers": 0,
@@ -457,6 +488,8 @@ class ResearchAgent:
             "query": query,
             "response": result.get("response", "No response generated"),
             "gaps": result.get("gaps", []),
+            "rejected_gaps": result.get("rejected_gaps", []),
+            "agent_disagreements": result.get("agent_disagreements", []),
             "paper_analysis": result.get("paper_analysis", []),
             "citations": self._extract_citations(result),
             "total_papers": len(result.get("paper_analysis", [])),

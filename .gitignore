@@ -75,3 +75,6 @@ desktop.ini
 # Logs
 *.log
 logs/
+
+# Keep evaluator gold answer key strictly out of Git & deployments
+ScrutinAI_Evaluator_Gold_Answer_Key.pdf

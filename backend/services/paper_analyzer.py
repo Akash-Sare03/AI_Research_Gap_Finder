@@ -10,6 +10,8 @@ from ..vectorstore.chroma_store import ChromaStore
 from ..analysis.external_researcher import ExternalResearcher
 from ..analysis.online_comparator import OnlineComparator
 from ..analysis.novel_discovery import NovelDiscovery
+from ..analysis.evidence_verifier import evidence_verifier
+from ..analysis.quantitative_engine import quantitative_engine
 from ..security.prompt_injection import prompt_injection_detector
 from ..security.output_validator import output_guard
 
@@ -149,13 +151,58 @@ For EACH improvement, provide:
         except Exception as e:
             raw_analysis = f"Analysis generation notice: {e}"
         
-        # 4. Parse Structured Items with full depth
-        explicit_limitations = self._parse_explicit_limitations(raw_analysis, title, full_text, comparison_analysis)
-        inferred_limitations = self._parse_inferred_limitations(raw_analysis, title, full_text, comparison_analysis)
+        # 4. Parse Structured Items and deterministically verify against source chunks
+        norm_chunks = [
+            {"id": c.get("chunk_id") or (c.get("metadata") or {}).get("chunk_id", ""), "text": c.get("content") or c.get("text", ""), "metadata": c.get("metadata", {})}
+            for c in chunks
+        ]
+        raw_explicit = self._parse_explicit_limitations(raw_analysis, title, full_text, comparison_analysis)
+        explicit_limitations = evidence_verifier.verify_explicit_limitations(raw_explicit, norm_chunks)
+        if not explicit_limitations:
+            explicit_limitations = evidence_verifier.extract_verified_limitation_sentences(norm_chunks)
+
+        raw_inferred = self._parse_inferred_limitations(raw_analysis, title, full_text, comparison_analysis)
+        inferred_limitations = evidence_verifier.verify_inferred_limitations(raw_inferred, norm_chunks)
+
         research_gaps = self._parse_research_gaps(raw_analysis, title, full_text, comparison_analysis)
         suggested_improvements = self._parse_suggested_improvements(raw_analysis, title, full_text, comparison_analysis)
-        
-        # 5. Agentic Novel Discovery
+
+        # Deterministic quantitative & statistical profile
+        quant_profile = quantitative_engine.extract_quantitative_profile(norm_chunks)
+        is_synthetic = bool(
+            metadata.get("is_synthetic_study")
+            or any((c.get("metadata") or {}).get("is_synthetic_study") for c in norm_chunks)
+            or evidence_verifier.detect_synthetic_benchmark_claims("real-world trial", full_text[:4000])
+        )
+
+        evidence_claims: List[Dict[str, Any]] = []
+        for idx, lim in enumerate(explicit_limitations[:6]):
+            evidence_claims.append({
+                "claim_id": f"exp_lim_{idx+1}",
+                "claim_text": lim.get("description") or lim.get("title", ""),
+                "claim_category": "explicit_limitation",
+                "supporting_passage": lim.get("quote") or lim.get("supporting_passage", ""),
+                "page_number": lim.get("page"),
+                "section_heading": lim.get("section_heading", "Limitations"),
+                "chunk_id": lim.get("chunk_id", ""),
+                "evidence_classification": lim.get("evidence_classification", "EXPLICITLY_STATED"),
+                "status_color": lim.get("status_color", "GREEN"),
+                "verification_status": lim.get("verification_status", "VERIFIED"),
+            })
+        for idx, lim in enumerate(inferred_limitations[:5]):
+            evidence_claims.append({
+                "claim_id": f"inf_lim_{idx+1}",
+                "claim_text": lim.get("problematic_aspect") or lim.get("description") or lim.get("title", ""),
+                "claim_category": "inferred_limitation",
+                "supporting_passage": lim.get("supporting_evidence", ""),
+                "page_number": lim.get("page_number"),
+                "section_heading": lim.get("section_heading", "Methodology"),
+                "evidence_classification": "REASONABLY_INFERRED",
+                "status_color": "YELLOW",
+                "verification_status": "PARTIALLY_GROUNDED" if lim.get("page_number") else "UNVERIFIED",
+            })
+
+        # 5. Agentic Novel Discovery (labeled explicitly as proposed/speculative directions)
         novel_audit = self.novel_discovery.discover_elite_audit(
             full_text=full_text,
             paper_id=paper_id,
@@ -164,19 +211,22 @@ For EACH improvement, provide:
             external_context=comparison_analysis,
             api_key=api_key,
         )
-        
+
         return {
             "paper_id": paper_id,
             "title": title,
             "domain": domain,
+            "is_synthetic_study": is_synthetic,
             "explicit_limitations": explicit_limitations,
             "inferred_limitations": inferred_limitations,
             "research_gaps": research_gaps,
             "suggested_improvements": suggested_improvements,
+            "quantitative_analysis": quant_profile,
+            "evidence_claims": evidence_claims,
             "novel_discoveries": novel_audit,
             "similar_papers": similar_papers,
             "comparison_analysis": comparison_analysis,
-            "generated_at": datetime.now().isoformat()
+            "generated_at": datetime.now().isoformat(),
         }
     
     def _parse_explicit_limitations(self, text: str, title: str, full_text: str, comp_context: str) -> List[Dict[str, Any]]:
@@ -223,15 +273,7 @@ For EACH improvement, provide:
         
         if current and (current.get("title") or current.get("description")):
             items.append(current)
-        
-        if not items:
-            items.append({
-                "title": "Restricted Empirical Evaluation Benchmark",
-                "quote": f"Evaluation in {title} is constrained to the reported datasets.",
-                "page": "Discussion & Methods",
-                "description": f"The authors explicitly note that validation was conducted under constrained experimental benchmarks, which may not capture unpredictable edge-case scenarios or high-noise operational conditions.",
-                "literature_comparison": f"Broader literature benchmarks emphasize the necessity of cross-domain stress-testing across diverse real-world distributions."
-            })
+
         return items
 
     def _parse_inferred_limitations(self, text: str, title: str, full_text: str, comp_context: str) -> List[Dict[str, Any]]:
@@ -277,18 +319,7 @@ For EACH improvement, provide:
         
         if current and (current.get("title") or current.get("description")):
             items.append(current)
-        
-        if not items:
-            items.append({
-                "title": f"Algorithmic Brittleness Under Out-of-Distribution Inputs",
-                "description": f"The architectural pipeline in {title} assumes clean structural representations and high signal-to-noise ratios, leading to potential performance degradation when deployed on raw, unstructured data.",
-                "reasoning_chain": [
-                    "The system relies on specific feature extraction assumptions present in the training corpora.",
-                    "Variations in noise or format directly distort downstream reasoning layers.",
-                    "Without an automated error-recovery gate, errors compound across pipeline stages."
-                ],
-                "literature_comparison": "Related research demonstrates that adding semantic fallback layers prevents compounding degradation in multi-stage pipelines."
-            })
+
         return items
 
     def _parse_research_gaps(self, text: str, title: str, full_text: str, comp_context: str) -> List[Dict[str, Any]]:
@@ -363,20 +394,7 @@ For EACH improvement, provide:
         
         if current and current.get("title"):
             items.append(current)
-        
-        if not items:
-            items.append({
-                "priority": "HIGH",
-                "title": f"Cross-Domain Generalization and Scalability of {title}",
-                "description": f"Investigating whether the core algorithmic mechanisms introduced in {title} retain high validation accuracy when scaled across heterogeneous, multi-modal scientific corpora.",
-                "impact": "Crucial for determining whether the proposed architecture represents a universal scientific discovery foundation.",
-                "evidence": f"Evaluation in {title} is centered on specific benchmark domains.",
-                "cross_literature_gap": "Existing literature focuses on single-modality tasks, leaving multi-domain autonomous synthesis unaddressed.",
-                "proposed_blueprint": [
-                    "Construct a cross-domain evaluation benchmark spanning 5 distinct scientific disciplines.",
-                    "Benchmark latency, citation hallucination rate, and hypothesis accuracy under extreme distribution shifts."
-                ]
-            })
+
         return items
 
     def _parse_suggested_improvements(self, text: str, title: str, full_text: str, comp_context: str) -> List[Dict[str, Any]]:
@@ -427,17 +445,5 @@ For EACH improvement, provide:
         
         if current and current.get("title"):
             items.append(current)
-        
-        if not items:
-            items.append({
-                "title": "Integrate Real-Time Verification and Consistency Gates",
-                "what_to_change": f"Add an automated multi-step verification gate between processing stages in {title}.",
-                "why_it_helps": "Prevents downstream error compounding and significantly suppresses hallucination during automated synthesis.",
-                "implementation_steps": [
-                    "Deploy an independent verification agent after each hypothesis generation step.",
-                    "Enforce strict API cross-referencing against PubMed and arXiv before final synthesis."
-                ],
-                "expected_benefit": "Reduces reference hallucination by an estimated 70-85% while boosting factual precision.",
-                "comparative_baseline": "Outperforms single-pass generation pipelines by introducing verifiable consensus scoring."
-            })
+
         return items

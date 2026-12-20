@@ -57,6 +57,8 @@ class RetrievalGuard:
         user_id: Optional[str],
         paper_id: Optional[str] = None,
         mask_pii: bool = False,
+        max_chunks_override: Optional[int] = None,
+        max_chars_override: Optional[int] = None,
     ) -> RetrievalValidationResult:
         """Filter chunks by ownership, sanitize indirect injections, and enforce context limits."""
         authorized: List[Dict[str, Any]] = []
@@ -64,8 +66,8 @@ class RetrievalGuard:
         flagged_inj = 0
         warnings: List[str] = []
 
-        max_chunks = security_config.MAX_CHUNKS_PER_QUERY
-        max_chars = security_config.MAX_CONTEXT_TOKENS * 4  # ~4 chars per token approximation
+        max_chunks = max_chunks_override if max_chunks_override is not None else security_config.MAX_CHUNKS_PER_QUERY
+        max_chars = max_chars_override if max_chars_override is not None else (security_config.MAX_CONTEXT_TOKENS * 4)
         total_chars = 0
 
         for chunk in chunks:

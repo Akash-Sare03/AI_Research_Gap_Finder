@@ -97,6 +97,7 @@ class SecurityConfigModel(BaseModel):
             "semanticscholar.org",
             "openalex.org",
             "doi.org",
+            "crossref.org",
             "springer.com",
             "link.springer.com",
             "frontiersin.org",
