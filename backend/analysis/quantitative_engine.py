@@ -524,16 +524,33 @@ class QuantitativeEngine:
     def _extract_simulation_disclosures(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         notes: List[Dict[str, Any]] = []
         seen = set()
+        caveat_tokens = (
+            "these are simulations",
+            "should be treated as exploratory",
+            "all data are synthetic",
+            "synthetic benchmark",
+            "synthetic research paper",
+            "underpowered",
+            "not statistically significant",
+            "cannot establish real-world",
+            "not real-world evidence",
+        )
         for ch in chunks:
-            txt = _normalize_unicode_minus(str(ch.get("text") or ch.get("content") or ""))
+            txt = _normalize_unicode_minus(re.sub(r"\s+", " ", str(ch.get("text") or ch.get("content") or "")).strip())
             page = (ch.get("metadata") or {}).get("page_number", 1)
-            for sent in re.split(r"(?<=[.!?])\s+", txt):
-                s_low = sent.lower()
-                if any(tok in s_low for tok in ("these are simulations", "exploratory", "synthetic", "underpowered", "not statistically significant", "cannot establish real-world")):
+            for sent in re.split(
+                r"(?<!\be\.g)(?<!\bi\.e)(?<!\bet\sal)(?<!\bFig)(?<!\bSec)(?<!\bEq)(?<=[.!?])\s+(?=[A-Z])",
+                txt,
+            ):
+                s = sent.strip()
+                if len(s) < 20 or len(s) > 320 or not re.match(r"^[A-Z][a-zA-Z]", s):
+                    continue
+                s_low = s.lower()
+                if any(tok in s_low for tok in caveat_tokens):
                     key = s_low[:70]
                     if key not in seen:
                         seen.add(key)
-                        notes.append({"note": sent.strip(), "page": page})
+                        notes.append({"note": s, "page": page})
         return notes[:10]
 
 

@@ -88,11 +88,33 @@ def sanitize_for_pdf(text: Any) -> str:
     return s
 
 def clean_xml_text(text: Any) -> str:
-    """Safely sanitize and escape text for ReportLab XML Paragraph parser."""
+    """Safely sanitize, format links/badges/markdown, and escape text for ReportLab XML Paragraph parser."""
     if text is None:
         return ""
     s = sanitize_for_pdf(text)
     s = html.escape(s, quote=False)
+    # Render Markdown links [Title](https://...) cleanly as styled ReportLab hyperlinks
+    def _link_repl(m):
+        label, url = m.group(1), m.group(2).strip()
+        if url.startswith(("https://", "http://")):
+            return f'<a href="{url}" color="#2563eb"><u>{label}</u></a>'
+        return label
+    s = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _link_repl, s)
+    # Colorize evidence classification badges cleanly in PDF headings
+    badge_colors = {
+        "GREEN": "#059669",
+        "BLUE": "#2563eb",
+        "YELLOW": "#b45309",
+        "ORANGE": "#c2410c",
+        "GREY": "#64748b",
+        "RED": "#b91c1c",
+    }
+    for bkey, bhex in badge_colors.items():
+        s = re.sub(
+            rf'\[({bkey}(?:\s*[:|-][^\]]*|\s*\([^)]*\))?)\]',
+            rf'<font color="{bhex}" size="7.5"><b>[\1]</b></font>',
+            s,
+        )
     s = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', s)
     s = re.sub(r'(?<!\*)\*([^*]+?)\*(?!\*)', r'<i>\1</i>', s)
     return s
@@ -108,7 +130,17 @@ class ReportGenerator:
     @staticmethod
     def _badge(color: str, classification: str = "") -> str:
         c = (color or "GREY").upper()
-        cls_txt = f" ({classification})" if classification else ""
+        friendly = {
+            "EXPLICITLY_STATED": "Source Evidence",
+            "DIRECTLY_CALCULATED": "Calculated",
+            "REASONABLY_INFERRED": "Inferred",
+            "EXTERNAL_LITERATURE_SUPPORTED": "External Literature",
+            "PROPOSED_HYPOTHESIS": "Proposed Hypothesis",
+            "UNSUPPORTED": "Rejected / Unsupported",
+            "INSUFFICIENT_EVIDENCE": "Limited Evidence",
+            "INSUFFICIENT_LITERATURE_COVERAGE": "Limited Literature Coverage",
+        }
+        cls_txt = f": {friendly.get(classification, classification)}" if classification else ""
         return f"[{c}{cls_txt}]"
 
     def _build_sections_17(
@@ -298,15 +330,50 @@ class ReportGenerator:
         report.append(f"## 4. Methodology Analysis {sec4['badge']}\n")
         report.append(f"{sec4['methodology']}\n")
         if sec4["hyperparameters"]:
-            report.append(f"- **Reported Hyperparameters & Setup:** {sec4['hyperparameters']}\n")
+            report.append("- **Reported Hyperparameters & Setup:**")
+            hp_items = sec4["hyperparameters"]
+            if isinstance(hp_items, list):
+                for h in hp_items:
+                    if isinstance(h, dict):
+                        report.append(f"  - {h.get('parameter', 'Parameter')}: `{h.get('raw_text') or h.get('value', '')}` *(Page {h.get('page', '?')})*")
+                    else:
+                        report.append(f"  - {h}")
+            elif isinstance(hp_items, dict):
+                for hk, hv in hp_items.items():
+                    report.append(f"  - {hk}: `{hv}`")
+            report.append("")
 
         # 5. Numerical & Statistical Analysis
         sec5 = s17["5_numerical_and_statistical_analysis"]
         report.append(f"## 5. Numerical and Statistical Analysis {sec5['badge']}\n")
         if sec5["sample_and_design"]:
-            report.append(f"- **Sample & Experimental Counts:** {sec5['sample_and_design']}")
+            report.append("- **Sample & Experimental Counts:**")
+            sd_items = sec5["sample_and_design"]
+            if isinstance(sd_items, list):
+                for s in sd_items[:8]:
+                    if isinstance(s, dict):
+                        report.append(f"  - {s.get('field', 'Sample')}: {s.get('raw') or s.get('value', '')} *(Page {s.get('page', '?')})*")
+                    else:
+                        report.append(f"  - {s}")
+            elif isinstance(sd_items, dict):
+                for sk, sv in sd_items.items():
+                    report.append(f"  - {sk}: {sv}")
         if sec5["metrics_by_type"]:
-            report.append(f"- **Typed Metrics:** {sec5['metrics_by_type']}")
+            report.append("- **Typed Metrics:**")
+            for mtype, mlist in (sec5["metrics_by_type"] or {}).items():
+                if isinstance(mlist, list) and mlist:
+                    vals = []
+                    for mv in mlist[:6]:
+                        if isinstance(mv, dict):
+                            if "mean_surplus" in mv:
+                                vals.append(f"{mv.get('condition', '')}: {mv.get('mean_surplus')} ({mv.get('surplus_rate_pct')}%)")
+                            elif "model" in mv:
+                                vals.append(f"{mv.get('model')}: {mv.get('value')} {mv.get('unit', '')}".strip())
+                            else:
+                                vals.append(str(mv.get("value", mv)))
+                        else:
+                            vals.append(str(mv))
+                    report.append(f"  - **{mtype}:** {', '.join(vals)}")
         if sec5["statistical_tests"]:
             report.append("- **Confidence Intervals & Significance Tests:**")
             for t in sec5["statistical_tests"]:
@@ -315,19 +382,24 @@ class ReportGenerator:
                 msg = t.get("interpretation") or t.get("explanation") or ""
                 report.append(f"  - Estimate {est}, 95% CI {ci}, p={t.get('p_value')} -> {msg}")
         if sec5["ablations"]:
-            report.append(f"- **Ablation Results:** {sec5['ablations']}")
+            report.append("- **Ablation Results:**")
+            for ab in sec5["ablations"]:
+                if isinstance(ab, dict):
+                    report.append(f"  - Without `{ab.get('removed_feature', 'feature')}`: MAE {ab.get('resulting_mae')} (+{ab.get('relative_increase_pct')}%) *(Page {ab.get('page', '?')})*")
+                else:
+                    report.append(f"  - {ab}")
         if sec5["verified_calculations"]:
             report.append("- **Deterministic Python Calculations:**")
             for calc in sec5["verified_calculations"]:
                 cname = calc.get("name") or calc.get("metric") or "Calculation"
                 cval = calc.get("calculated_value") or calc.get("value") or ""
-                report.append(f"  - {cname}: {cval} ({calc.get('formula', '')})")
+                report.append(f"  - {cname}: {cval} (`{calc.get('formula', '')}`)")
         if sec5["rounding_checks"]:
             report.append("- **Rounding Consistency Notes:**")
             for rc in sec5["rounding_checks"]:
                 report.append(f"  - {rc.get('note')}")
         if not any([sec5["sample_and_design"], sec5["metrics_by_type"], sec5["statistical_tests"], sec5["verified_calculations"]]):
-            report.append("- No structured numerical tables were extracted cleanly from retrieved passages.\n")
+            report.append("*No structured numerical metrics or statistical tables were extracted from this document.*\n")
         else:
             report.append("")
 
@@ -338,7 +410,7 @@ class ReportGenerator:
             for node in sec6["concepts"][:8]:
                 report.append(f"- **{node.get('label', 'Concept')}** ({node.get('type', 'Entity')})")
         else:
-            report.append("- Core paper concepts are summarized in Sections 1-4.")
+            report.append("*Core paper concepts are summarized in Sections 1-4.*")
         report.append("")
 
         # 7. Author-Stated Limitations
@@ -346,13 +418,17 @@ class ReportGenerator:
         report.append(f"## 7. Author-Stated Limitations {s17['7_author_stated_limitations']['badge']}\n")
         if explicit:
             for i, item in enumerate(explicit, 1):
+                clean_q = str(item.get("quote") or "").strip().strip('"').strip("'")
+                clean_d = str(item.get("description") or "").strip()
                 report.append(f"### 7.{i} {item.get('title', 'Explicit Limitation')} *(Page {item.get('page', '?')})*")
-                if item.get("quote"):
-                    report.append(f"> \"{item.get('quote')}\"")
-                if item.get("description"):
-                    report.append(f"\n**Analysis:** {item.get('description')}\n")
+                if clean_q:
+                    report.append(f"> {clean_q}")
+                if clean_d and clean_d != clean_q:
+                    report.append(f"\n**Analysis:** {clean_d}\n")
+                else:
+                    report.append("")
         else:
-            report.append("- No verified author-stated limitations extracted beyond general caveats.\n")
+            report.append("*No explicit author-stated limitations extracted beyond general caveats.*\n")
 
         # 8. Independently Inferred Limitations
         inferred = s17["8_independently_inferred_limitations"]["items"]
@@ -367,7 +443,7 @@ class ReportGenerator:
                         report.append(f"- {step}")
                 report.append("")
         else:
-            report.append("- No additional inferred limitations validated.\n")
+            report.append("*No additional inferred limitations recorded for this session.*\n")
 
         # 9. Research Gap Identification
         gaps = s17["9_research_gap_identification"]["items"]
@@ -382,7 +458,7 @@ class ReportGenerator:
                     report.append(f"**Paper Evidence:** {gap.get('evidence')}")
                 report.append("")
         else:
-            report.append("- No verified research gaps cached for this report run.\n")
+            report.append("*Run Deep Analysis to populate prioritized research gaps.*\n")
 
         # 10. Generated Research Hypotheses
         hyps = s17["10_generated_research_hypotheses"]["items"]
@@ -398,7 +474,7 @@ class ReportGenerator:
                     report.append(f"- **Falsification Criteria:** {h.get('falsification_criteria')}")
                 report.append("")
         else:
-            report.append("- Run Autonomous Discovery or Novel Insights to populate candidate hypotheses.\n")
+            report.append("*Run Autonomous Discovery or Novel Insights to populate candidate hypotheses.*\n")
 
         # 11. Cross-Domain Concept Combinations
         sec11 = s17["11_cross_domain_concept_combinations"]
@@ -408,16 +484,21 @@ class ReportGenerator:
         for item in sec11["items"]:
             report.append(f"- **{item.get('title', 'Cross-Domain Combination')}:** {item.get('the_core_paradigm', '')}")
         if not sec11["combinatorial_lineage"] and not sec11["items"]:
-            report.append("- No cross-domain combinations recorded in cache yet.")
+            report.append("*No cross-domain combinations recorded in cache yet.*")
         report.append("")
 
         # 12. Literature Comparison
         sec12 = s17["12_literature_comparison"]
         report.append(f"## 12. Literature Comparison {sec12['badge']}\n")
-        report.append(f"- **Novelty Verification Note:** {sec12['novelty_caveat']}")
+        if sec12["similar_papers"]:
+            nov_note = sec12["novelty_caveat"] if "absence of retrieved" not in sec12["novelty_caveat"].lower() else "Compared against retrieved verified publications; broader manual citation screening is recommended before claiming field-wide novelty."
+            report.append(f"- **Novelty Verification Note:** {nov_note}")
+        else:
+            report.append(f"- **Novelty Verification Note:** {sec12['novelty_caveat']}")
         if sec12["comparison_analysis"]:
             report.append(f"\n{sec12['comparison_analysis']}\n")
         if sec12["similar_papers"]:
+            report.append("### Verified External Publications")
             for p in sec12["similar_papers"]:
                 report.append(f"- [{p.get('title', 'Paper')}]({p.get('url', '#')}) ({p.get('year') or 'n.d.'}, DOI: {p.get('doi') or 'N/A'}) — {p.get('verification_status', 'VERIFIED')}")
         report.append("")
@@ -433,7 +514,7 @@ class ReportGenerator:
             for dis in sec13["agent_disagreements"]:
                 report.append(f"- {dis.get('challenger', 'Critic')} vs {dis.get('target', 'Actor')} ({dis.get('resolution_status', '')}): {dis.get('objection', '')}")
         if not sec13["rejected_hypotheses"] and not sec13["agent_disagreements"]:
-            report.append("- No rejected hypotheses or adversarial disagreements logged yet.\n")
+            report.append("*No rejected hypotheses or adversarial disagreements logged yet.*\n")
         else:
             report.append("")
 
@@ -563,9 +644,10 @@ class ReportGenerator:
         c_card_bg = colors_dict['card_bg']
         
         body_style = styles['Body_Custom']
+        h1_style = styles.get('Heading1_Custom', styles['Heading2_Custom'])
         h2_style = styles['Heading2_Custom']
-        h3_style = ParagraphStyle('H3_Custom', parent=h2_style, fontSize=9, leading=12, textColor=c_primary, spaceBefore=4, spaceAfter=2)
-        bullet_style = ParagraphStyle('Bullet_Custom', parent=body_style, leftIndent=12, firstLineIndent=-8, spaceAfter=2)
+        h3_style = ParagraphStyle('H3_Custom', parent=h2_style, fontSize=8.8, leading=12, textColor=c_primary, spaceBefore=4, spaceAfter=2)
+        bullet_style = ParagraphStyle('Bullet_Custom', parent=body_style, leftIndent=12, firstLineIndent=-8, spaceAfter=2.5)
         quote_style = styles['Quote_Custom']
         
         # Table cell styles
@@ -643,37 +725,42 @@ class ReportGenerator:
                 continue
             
             # Headings
-            if line.startswith('### '):
-                h_text = clean_xml_text(line[4:].strip())
+            if line.startswith('#### '):
+                h_text = clean_xml_text(line[5:].strip())
                 story.append(Paragraph(h_text, h3_style))
+                i += 1
+                continue
+            elif line.startswith('### '):
+                h_text = clean_xml_text(line[4:].strip())
+                story.append(Paragraph(h_text, h2_style))
                 i += 1
                 continue
             elif line.startswith('## '):
                 h_text = clean_xml_text(line[3:].strip())
-                story.append(Paragraph(h_text, h2_style))
+                story.append(Paragraph(h_text, h1_style))
                 i += 1
                 continue
             elif line.startswith('# '):
                 h_text = clean_xml_text(line[2:].strip())
-                story.append(Paragraph(h_text, h2_style))
+                story.append(Paragraph(h_text, h1_style))
                 i += 1
                 continue
-            
-            # Bullet / Numbered lists
-            if line.startswith(('-', '*', '•')) or re.match(r'^\d+\.\s', line):
-                bullet_match = re.match(r'^(\d+\.|\-|\*|•)\s*(.*)', line)
-                if bullet_match:
-                    prefix = bullet_match.group(1)
-                    content = bullet_match.group(2)
-                    bullet_sym = '&bull; ' if prefix in ['-', '*', '•'] else f'{prefix} '
-                    p_text = f"{bullet_sym}{clean_xml_text(content)}"
-                    story.append(Paragraph(p_text, bullet_style))
-                    i += 1
-                    continue
-            
-            # Blockquotes
+
+            # Bullet / Numbered lists (require whitespace after marker so **bold** / *italic* lines stay intact!)
+            bullet_match = re.match(r'^(\d+\.|[-*•])\s+(.*)', line)
+            if bullet_match:
+                prefix = bullet_match.group(1)
+                content = bullet_match.group(2)
+                bullet_sym = '&bull; ' if prefix in ['-', '*', '•'] else f'{prefix} '
+                p_text = f"{bullet_sym}{clean_xml_text(content)}"
+                story.append(Paragraph(p_text, bullet_style))
+                i += 1
+                continue
+
+            # Blockquotes (strip extra outer quotes to avoid ""..."" wrapping)
             if line.startswith('>'):
-                q_text = clean_xml_text(line.lstrip('>').strip())
+                q_raw = line.lstrip('>').strip().strip('"').strip("'")
+                q_text = clean_xml_text(q_raw)
                 story.append(Paragraph(f"\"{q_text}\"", quote_style))
                 i += 1
                 continue
@@ -813,6 +900,7 @@ class ReportGenerator:
         
         styles_dict = {
             'Body_Custom': body_style,
+            'Heading1_Custom': h1_style,
             'Heading2_Custom': h2_style,
             'Quote_Custom': quote_style
         }
@@ -867,15 +955,19 @@ class ReportGenerator:
             story.append(flow_table)
             story.append(Spacer(1, 6))
 
-        # Render full 17-section evidence-coded report body cleanly (Sections 1-17 + Q&A appendix)
-        body_start = md_content.find("## 1.")
+        # Render 17-section evidence-coded report body cleanly without duplicating Section 1 or the footer
+        start_marker = "## 2." if simplified_summary else "## 1."
+        body_start = md_content.find(start_marker)
+        if body_start == -1:
+            body_start = md_content.find("## 1.")
         md_sections = md_content[body_start:] if body_start != -1 else md_content
+        md_sections = re.sub(r"\n---\n\*Report generated by ScrutinAI.*$", "", md_sections, flags=re.DOTALL).strip()
         self._render_markdown_to_story(md_sections, story, styles_dict, colors_dict, max_printable_width)
         story.append(Spacer(1, 4))
 
         # Footer
         story.append(HRFlowable(width="100%", thickness=1, color=c_border, spaceBefore=8, spaceAfter=4))
-        story.append(Paragraph("<i>Report generated autonomously by ScrutinAI - Research Gap Finder(Elite Academic Discovery Assistant)</i>", subtitle_style))
+        story.append(Paragraph("<i>Report generated autonomously by ScrutinAI - Research Gap Finder (Elite Academic Discovery Assistant)</i>", subtitle_style))
         
         # Build PDF Document
         doc.build(story)

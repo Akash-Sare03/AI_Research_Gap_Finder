@@ -250,13 +250,20 @@ class EvidenceVerifier:
             "may not capture", "modest", "not statistically significant", "caution",
         )
         for ch in chunks:
-            text = str(ch.get("text") or ch.get("content") or "")
+            text = re.sub(r"\s+", " ", str(ch.get("text") or ch.get("content") or "")).strip()
             meta = ch.get("metadata") or {}
             sec = str(meta.get("section_heading") or "").lower()
             page = meta.get("page_number", 1)
-            for sent in re.split(r"(?<=[.!?])\s+", text):
+            for sent in re.split(
+                r"(?<!\be\.g)(?<!\bi\.e)(?<!\bet\sal)(?<!\bFig)(?<!\bSec)(?<!\bEq)(?<=[.!?])\s+(?=[A-Z])",
+                text,
+            ):
                 s = sent.strip()
-                if len(s) < 30 or len(s) > 320:
+                if len(s) < 35 or len(s) > 320:
+                    continue
+                if not re.match(r"^[A-Z][a-zA-Z]", s):
+                    continue
+                if re.search(r"\b(?:e\.g|i\.e|et\s+al|Fig|Sec|Eq)\.$", s, re.IGNORECASE):
                     continue
                 s_low = s.lower()
                 if ("limitation" in sec or "discussion" in sec or "conclusion" in sec or any(m in s_low for m in lim_markers)) and any(m in s_low for m in lim_markers):

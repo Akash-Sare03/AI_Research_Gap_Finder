@@ -305,13 +305,30 @@ def test_17_section_report_generator_markdown_json_pdf():
     for heading in ["## 1. Executive Summary", "## 5. Numerical and Statistical Analysis", "## 7. Author-Stated Limitations", "## 13. Critical Review and Rejected Hypotheses", "## 17. References"]:
         assert heading in md
     assert "[GREEN" in md and "[BLUE" in md and "[GREY" in md
+    assert "{'field'" not in md
+
+    # Verify clean XML rendering: bold labels, links, badges, and quotes never break into raw *Label:** or ""quote""
+    from backend.services.report_generator import clean_xml_text
+    assert "<a href=" in clean_xml_text("[Study A](https://doi.org/10.1000/test)")
+    assert "<b>Analysis:</b>" in clean_xml_text("**Analysis:** Neat output")
+    assert "*Analysis:**" not in clean_xml_text("**Analysis:** Neat output")
 
     exported = rg.export_to_json(analysis)
     assert "sections_17" in exported
     assert len(exported["sections_17"]) == 17
 
-    pdf_bytes = rg.generate_pdf_report(analysis, paper_id="p_test")
+    pdf_bytes = rg.generate_pdf_report(
+        analysis,
+        paper_id="p_test",
+        simplified_summary={"what_it_solves": {"plain_summary": "Summary", "problem": "P", "solution": "S", "impact": "I"}},
+        comparison={"similar_papers": [{"title": "Related Work", "url": "https://doi.org/10.1000/x", "year": 2024, "doi": "10.1000/x"}], "comparison_analysis": "**Context**\nText"},
+    )
     assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 1500
+    import io, pypdf
+    extracted = "\n".join(p.extract_text() or "" for p in pypdf.PdfReader(io.BytesIO(pdf_bytes)).pages)
+    assert "*Analysis:**" not in extracted
+    assert "*Context**" not in extracted
+    assert '""All data are synthetic.""' not in extracted
 
 
 def test_answer_question_handles_simulation_notes_without_join_typeerror(tmp_path):
