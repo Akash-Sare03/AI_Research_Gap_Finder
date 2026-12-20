@@ -466,7 +466,10 @@ class ReportGenerator:
         report.append(f"## 16. Risks and Limitations {sec16['badge']}\n")
         if sec16["notes"]:
             for note in sec16["notes"]:
-                report.append(f"- {note}")
+                if isinstance(note, dict):
+                    report.append(f"- {note.get('note', '')} *(Page {note.get('page', '?')})*")
+                else:
+                    report.append(f"- {note}")
         else:
             report.append("- Hypotheses and inferred directions remain untested prior to empirical experimentation.")
         report.append("")

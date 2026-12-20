@@ -365,6 +365,8 @@ class BenchmarkEvaluator:
                     api_key=api_key,
                     user_id=eval_user,
                 )
+                if not ans_res.get("success"):
+                    raise RuntimeError(f"Q&A prompt {item['id']} failed: {ans_res.get('error')}")
                 ans_txt = str(ans_res.get("answer", ""))
                 qa_answers[item["id"]] = ans_txt
                 qa_history.append({"question": item["prompt"], "answer": ans_txt})

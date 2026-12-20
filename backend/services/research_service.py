@@ -712,7 +712,11 @@ class ResearchService:
                     quant_context_lines.append(f"- Rounding consistency notes: {json.dumps(rc)}")
                 sim_notes = quant_profile.get("simulation_vs_observed_notes") or []
                 if sim_notes:
-                    quant_context_lines.append(f"- Simulation/Synthetic caveats: {'; '.join(sim_notes)}")
+                    sim_strs = [
+                        (f"{s.get('note', '')} (Page {s.get('page', '?')})" if isinstance(s, dict) else str(s)).strip()
+                        for s in sim_notes
+                    ]
+                    quant_context_lines.append(f"- Simulation/Synthetic caveats: {'; '.join(sim_strs)}")
             quant_context_block = "\n".join(quant_context_lines)
 
             explicit_context = ""

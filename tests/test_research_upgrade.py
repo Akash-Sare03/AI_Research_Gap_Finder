@@ -314,6 +314,40 @@ def test_17_section_report_generator_markdown_json_pdf():
     assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 1500
 
 
+def test_answer_question_handles_simulation_notes_without_join_typeerror(tmp_path):
+    from types import SimpleNamespace
+    from backend.services.research_service import ResearchService
+
+    svc = ResearchService.__new__(ResearchService)
+    svc.cache_dir = tmp_path
+    svc._paper_analyses = {}
+    svc._simplified_summaries = {}
+    svc._novel_discoveries = {}
+    svc._comparisons = {}
+    svc._qa_caches = {}
+    svc._chat_histories = {}
+    svc._novel_discovery = SimpleNamespace(detect_domain=lambda t, title="": "Operations Research")
+
+    chunks = [
+        {
+            "id": "sim_c1",
+            "text": "All data are synthetic. A +2/+6 buffer sensitivity analysis showed simulated stockouts changed from 5 to 9; these are simulations, not observed randomized outcomes.",
+            "metadata": {"paper_id": "sim_paper", "title": "Sim Study", "page_number": 4, "total_pages": 5, "user_id": "guest", "has_numbers": True},
+        }
+    ]
+    svc.vectorstore = SimpleNamespace(
+        get_paper_chunks=lambda pid, user_id=None, limit=None: chunks,
+        paper_exists_for_other_user=lambda pid, user_id=None: False,
+        search_with_filter=lambda q, filter_dict, top_k=15, user_id=None: chunks,
+    )
+    svc.embedder = SimpleNamespace(embed_text=lambda t: [0.1])
+    svc.llm = SimpleNamespace(generate=lambda prompt, **kw: "These buffer results are simulated sensitivity analyses, not observed outcomes [Page 4].")
+
+    res = svc.answer_question("Are the buffer results observed or simulated?", paper_id="sim_paper", user_id="guest")
+    assert res["success"] is True
+    assert "simulated" in res["answer"].lower()
+
+
 def test_isolated_100_point_gold_benchmark():
     evaluator = BenchmarkEvaluator(project_root=ROOT_DIR)
     res = evaluator.run_isolated_benchmark(use_offline_llm_fallback=True)
