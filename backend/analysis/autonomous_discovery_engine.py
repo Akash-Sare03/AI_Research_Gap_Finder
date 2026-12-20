@@ -1,42 +1,656 @@
 # backend/analysis/autonomous_discovery_engine.py
-# End-to-End Combinatorial Multi-Agent Scientific Discovery Engine with Interactive Galaxy Graph
+# End-to-End Combinatorial Multi-Agent Scientific Discovery Engine (LangGraph Cyclic Debate + Galaxy Graph)
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, TypedDict
 import json
 import re
 import time
 
+from langgraph.graph import StateGraph, END
+
 from ..core.config import Config
 from ..core.llm import LLMService, GroqRateLimitError
+from ..models.evidence import (
+    EvidenceClassification,
+    EvidenceColor,
+    HypothesisRejectionCategory,
+    NoveltyClassification,
+)
 from ..security.agent_permissions import agent_security
 from ..security.audit_logger import audit_logger
 from ..security.output_validator import output_guard
 from ..security.prompt_injection import prompt_injection_detector
 from ..security.security_config import security_config
+from .evidence_verifier import evidence_verifier
+from .quantitative_engine import quantitative_engine
+
+
+COMBINATION_AXES = [
+    "Method A + Method B",
+    "Finding A + Finding B",
+    "Limitation A + Existing technique B",
+    "Variable A + Variable B",
+    "Model A + Alternative architecture B",
+    "Cross-domain concept A + Research problem B",
+    "Experimental observation A + Mathematical technique B",
+]
+
+REJECTION_CATEGORY_VALUES = {cat.value for cat in HypothesisRejectionCategory}
+
+
+class DiscoveryState(TypedDict, total=False):
+    paper_id: str
+    title: str
+    domain: str
+    text_chunks: List[str]
+    raw_context: str
+    clean_ctx: str
+    sample_context: str
+    api_key: Optional[str]
+    user_id: Optional[str]
+    external_literature: List[Dict[str, Any]]
+    quantitative_profile: Dict[str, Any]
+    ontology: Dict[str, Any]
+    initial_hypothesis: Dict[str, Any]
+    candidate_hypotheses: List[Dict[str, Any]]
+    initial_critique: Dict[str, Any]
+    critique: Dict[str, Any]
+    reevaluation_critique: Dict[str, Any]
+    validation_decision: str
+    rejected_hypotheses: List[Dict[str, Any]]
+    agent_disagreements: List[Dict[str, Any]]
+    refined_hypothesis: Dict[str, Any]
+    final_synthesis: Dict[str, Any]
+    revision_count: int
+    max_revisions: int
+    deep_debate: bool
+    start_time: float
+    max_total_timeout: float
+    per_step_timeout: float
+    step_durations: Dict[str, str]
+    debate_trace: List[str]
 
 
 class AutonomousDiscoveryEngine:
     """
     Autonomous 5-Agent Combinatorial Scientific Discovery Engine (v2.0).
-    Outperforms single-pass LLM prompting via structured decomposition,
-    anti-overlap taboo filtering, Zwicky morphological permutation synthesis,
-    adversarial falsifiability auditing, and first-principles hardening:
-      1. ConceptMapper: Maps entities, what the paper ALREADY solved (taboo list),
-         hidden implicit assumptions, contradictions, and unexplored dimensions.
-      2. IdeaTheorist: Synthesizes 3 morphological permutations combining untouched
-         assumptions x structural operators x cross-domain mechanisms, scoring each.
-      3. PeerReferee: Audits for paper overlap (anti-plagiarism/anti-repetition)
-         and logical/empirical soundness; can reject and force a pivot.
-      4. SelfCorrectionLead: Executes a combinatorial pivot if overlap/flaw was
-         detected, or hardens invariant bounds against critic objections.
-      5. BlueprintArchitect: Produces a domain-native verified breakthrough,
-         explicitly proving what the paper missed + a 3-phase testing protocol.
+    Uses a compiled LangGraph StateGraph with bounded adversarial debate:
+      1. ConceptMapper (evidence_extraction): Maps entities, solved taboo list,
+         implicit assumptions, contradictions, unexplored dimensions, and quantitative facts.
+      2. IdeaTheorist (hypothesis_generation): Synthesizes up to 3 deduplicated
+         combinatorial hypotheses across 7 structured axes with 17 schema fields.
+      3. PeerReferee (critical_review): Audits for overlap, logical/empirical flaws,
+         assigns mandatory rejection categories, and decides REJECT / REVISE / ACCEPT_PROVISIONALLY.
+      4. SelfCorrectionLead (hypothesis_revision): Revises/pivots unaccepted ideas with
+         invariant bounds and loops back to PeerReferee for re-evaluation.
+      5. BlueprintArchitect (final_synthesis): Synthesizes verified facts, disagreements,
+         rejected ideas, accepted hypotheses (PROPOSED_HYPOTHESIS/ORANGE), and roadmap.
     """
 
     ENGINE_VERSION = "2.0_combinatorial"
 
     def __init__(self):
         self.llm = LLMService()
+        self.graph = self._build_graph()
+        self.app = self.graph.compile()
+
+    def _build_graph(self) -> StateGraph:
+        """Build cyclic LangGraph StateGraph for bounded adversarial multi-agent debate."""
+        graph = StateGraph(DiscoveryState)
+        graph.add_node("evidence_extraction", self._node_evidence_extraction)
+        graph.add_node("hypothesis_generation", self._node_hypothesis_generation)
+        graph.add_node("critical_review", self._node_critical_review)
+        graph.add_node("hypothesis_revision", self._node_hypothesis_revision)
+        graph.add_node("final_synthesis", self._node_final_synthesis)
+
+        graph.set_entry_point("evidence_extraction")
+        graph.add_edge("evidence_extraction", "hypothesis_generation")
+        graph.add_edge("hypothesis_generation", "critical_review")
+        graph.add_conditional_edges(
+            "critical_review",
+            self._route_after_critique,
+            {
+                "revise": "hypothesis_revision",
+                "finalize": "final_synthesis",
+            },
+        )
+        graph.add_edge("hypothesis_revision", "critical_review")
+        graph.add_edge("final_synthesis", END)
+        return graph
+
+    @staticmethod
+    def _remaining_budget(state: DiscoveryState) -> float:
+        elapsed = time.time() - float(state.get("start_time", time.time()))
+        return max(0.0, float(state.get("max_total_timeout", 44.0)) - elapsed)
+
+    @staticmethod
+    def _step_timeout(state: DiscoveryState, cap: float = 16.0) -> float:
+        rem = max(0.0, float(state.get("max_total_timeout", 44.0)) - (time.time() - float(state.get("start_time", time.time()))))
+        per_step = float(state.get("per_step_timeout", 16.0))
+        if Config.IS_SERVERLESS:
+            return max(6.0, min(per_step, cap, rem if rem > 0 else cap))
+        return max(10.0, min(per_step, rem if rem > 10.0 else per_step))
+
+    @staticmethod
+    def _token_jaccard(text_a: str, text_b: str) -> float:
+        tokens_a = {t for t in re.findall(r"[a-z0-9]{3,}", (text_a or "").lower())}
+        tokens_b = {t for t in re.findall(r"[a-z0-9]{3,}", (text_b or "").lower())}
+        if not tokens_a or not tokens_b:
+            return 0.0
+        return len(tokens_a & tokens_b) / max(1, len(tokens_a | tokens_b))
+
+    @classmethod
+    def _deduplicate_hypotheses(cls, records: List[Dict[str, Any]], threshold: float = 0.65) -> List[Dict[str, Any]]:
+        """Remove semantically duplicate candidate hypotheses using token Jaccard similarity."""
+        unique: List[Dict[str, Any]] = []
+        for rec in records:
+            sig = f"{rec.get('proposed_research_title', '')} {rec.get('proposed_novel_combination', '')} {rec.get('expected_mechanism', '')}"
+            if any(
+                cls._token_jaccard(
+                    sig,
+                    f"{u.get('proposed_research_title', '')} {u.get('proposed_novel_combination', '')} {u.get('expected_mechanism', '')}",
+                )
+                >= threshold
+                for u in unique
+            ):
+                continue
+            unique.append(rec)
+        return unique[:3]
+
+    @staticmethod
+    def _normalize_candidate_hypotheses(
+        hypothesis: Dict[str, Any],
+        ontology: Dict[str, Any],
+        title: str,
+        domain: str,
+        external_literature: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Build structured 17-field hypothesis records from candidate permutations & primary proposal."""
+        raw_perms = hypothesis.get("candidate_permutations") or []
+        solved_preview = "; ".join(ontology.get("already_solved_in_paper", [])[:2]) or f"Baseline in {title}"
+        assumptions = ontology.get("implicit_assumptions", [])
+        default_gap = assumptions[0] if assumptions else f"Unexplored structural assumption in {title}"
+        novelty_default = (
+            NoveltyClassification.NOVELTY_NOT_VERIFIED.value
+            if not external_literature
+            else NoveltyClassification.POTENTIAL_RESEARCH_EXTENSION.value
+        )
+
+        candidates_raw: List[Dict[str, Any]] = []
+        for idx, perm in enumerate(raw_perms[:3]):
+            if isinstance(perm, dict):
+                candidates_raw.append(perm)
+
+        if not candidates_raw:
+            candidates_raw = [{
+                "name": hypothesis.get("hypothesis_name") or hypothesis.get("title") or f"Hypothesis for {title}",
+                "combination": hypothesis.get("combinatorial_lineage") or hypothesis.get("core_concept") or "Assumption x Operator x Orthogonal Mechanism",
+                "combination_axis": hypothesis.get("combination_axis") or COMBINATION_AXES[min(idx, len(COMBINATION_AXES) - 1)] if candidates_raw else COMBINATION_AXES[2],
+                "mechanism_sketch": hypothesis.get("core_concept") or hypothesis.get("core_mechanism") or "",
+                "overlap_check": hypothesis.get("why_unseen_in_paper_or_single_llm") or default_gap,
+                "novelty_score": 8,
+                "logic_score": 8,
+            }]
+
+        records: List[Dict[str, Any]] = []
+        for i, cand in enumerate(candidates_raw[:3], start=1):
+            c_title = cand.get("name") or (
+                hypothesis.get("hypothesis_name") if i == 1 else f"Candidate Hypothesis {i} for {title}"
+            )
+            combo = cand.get("combination") or hypothesis.get("core_concept") or "Concept A + Mechanism B"
+            axis = cand.get("combination_axis") or COMBINATION_AXES[(i - 1) % len(COMBINATION_AXES)]
+            mech = cand.get("mechanism_sketch") or hypothesis.get("core_concept") or ""
+            records.append({
+                "hypothesis_id": f"HYP-{i}",
+                "proposed_research_title": c_title,
+                "problem_being_addressed": cand.get("problem_being_addressed") or default_gap,
+                "existing_knowledge": cand.get("existing_knowledge") or solved_preview,
+                "research_gap": cand.get("research_gap") or cand.get("overlap_check") or default_gap,
+                "supporting_evidence": cand.get("supporting_evidence") or ontology.get("core_axiom", f"Grounded in {title}"),
+                "proposed_novel_combination": f"[{axis}] {combo}",
+                "combination_axis": axis,
+                "scientific_reasoning": cand.get("scientific_reasoning") or hypothesis.get("theoretical_foundation") or mech,
+                "expected_mechanism": mech,
+                "proposed_methodology": cand.get("proposed_methodology") or f"Controlled intervention isolating {c_title} in {domain}.",
+                "experimental_design": cand.get("experimental_design") or "Matched baseline vs. proposed mechanism ablation with held-out validation.",
+                "required_dataset": cand.get("required_dataset") or f"Domain-matched longitudinal or benchmark dataset in {domain} (not yet empirically executed).",
+                "evaluation_metrics": cand.get("evaluation_metrics") or "Domain-native error/effect metrics, confidence intervals, and ablation deltas.",
+                "expected_contribution": cand.get("expected_contribution") or hypothesis.get("expected_gain") or f"Addresses unexplored dimension in {domain}.",
+                "potential_limitations": cand.get("potential_limitations") or "Untested empirically; sensitive to data availability and boundary assumptions.",
+                "falsification_criteria": cand.get("falsification_criteria") or "Rejected if intervention fails to outperform the original baseline under matched statistical bounds.",
+                "novelty_verification_status": cand.get("novelty_verification_status") or novelty_default,
+                "evidence_classification": EvidenceClassification.PROPOSED_HYPOTHESIS.value,
+                "evidence_color": EvidenceColor.ORANGE.value,
+                "novelty_score": cand.get("novelty_score", 8),
+                "logic_score": cand.get("logic_score", 8),
+            })
+        return records
+
+    @staticmethod
+    def _normalize_rejection_category(raw_cat: Optional[str]) -> str:
+        if raw_cat:
+            low = raw_cat.strip().lower()
+            for valid in REJECTION_CATEGORY_VALUES:
+                if valid.lower() == low or low in valid.lower():
+                    return valid
+            if "unsupported" in low:
+                return HypothesisRejectionCategory.UNSUPPORTED_BY_SOURCE.value
+            if "contradict" in low:
+                return HypothesisRejectionCategory.CONTRADICTS_SOURCE_FINDINGS.value
+            if "repeat" in low or "overlap" in low or "duplicat" in low:
+                return HypothesisRejectionCategory.DUPLICATE_OF_EXISTING_CONCEPT.value
+            if "implaus" in low or "flawed" in low:
+                return HypothesisRejectionCategory.SCIENTIFICALLY_IMPLAUSIBLE.value
+            if "experiment" in low:
+                return HypothesisRejectionCategory.INSUFFICIENT_EXPERIMENTAL_DESIGN.value
+            if "data" in low:
+                return HypothesisRejectionCategory.REQUIRES_UNAVAILABLE_DATA.value
+            if "speculat" in low:
+                return HypothesisRejectionCategory.TOO_SPECULATIVE.value
+            if "novelty" in low:
+                return HypothesisRejectionCategory.UNVERIFIABLE_NOVELTY.value
+        return HypothesisRejectionCategory.NEEDS_FURTHER_VALIDATION.value
+
+    def _deterministic_reevaluate_revision(
+        self,
+        title: str,
+        domain: str,
+        ontology: Dict[str, Any],
+        initial_critique: Dict[str, Any],
+        refined: Dict[str, Any],
+        clean_ctx: str,
+    ) -> Dict[str, Any]:
+        """Agent 4 Pass 2 deterministic re-evaluation of the revised hypothesis."""
+        solved_items = ontology.get("already_solved_in_paper", [])
+        refined_text = f"{refined.get('refined_title', '')} {refined.get('hardened_mechanism', '')}"
+        max_overlap = max((self._token_jaccard(refined_text, str(s)) for s in solved_items), default=0.0)
+        has_adjustment = len(str(refined.get("structural_adjustments", "")).strip()) >= 15
+        has_falsification = len(str(refined.get("falsification_mitigation", "")).strip()) >= 15
+        domain_ok = output_guard.check_domain_consistency(clean_ctx[:4000], refined_text, detected_domain=domain)
+        synthetic_flags = evidence_verifier.detect_synthetic_benchmark_claims(refined_text, clean_ctx[:4000])
+
+        issues: List[str] = []
+        if max_overlap >= 0.55:
+            issues.append(f"Revised hypothesis still overlaps significantly (Jaccard={max_overlap:.2f}) with already-solved paper elements.")
+        if not has_adjustment:
+            issues.append("Revision lacks concrete structural adjustment addressing the critic objection.")
+        if not has_falsification:
+            issues.append("Revision lacks explicit falsification criteria.")
+        if not domain_ok:
+            issues.append("Revised hypothesis drifts outside the source paper's scientific domain.")
+        issues.extend(synthetic_flags)
+
+        if issues:
+            decision = "REJECT" if max_overlap >= 0.55 or not domain_ok else "REVISE"
+            return {
+                "reevaluation_passed": False,
+                "validation_decision": decision,
+                "residual_issues": issues,
+                "rejection_category": (
+                    HypothesisRejectionCategory.DUPLICATE_OF_EXISTING_CONCEPT.value
+                    if max_overlap >= 0.55
+                    else HypothesisRejectionCategory.NEEDS_FURTHER_VALIDATION.value
+                ),
+                "overlap_jaccard": round(max_overlap, 3),
+                "notes": "; ".join(issues),
+            }
+
+        return {
+            "reevaluation_passed": True,
+            "validation_decision": "ACCEPT_PROVISIONALLY",
+            "residual_issues": [],
+            "overlap_jaccard": round(max_overlap, 3),
+            "notes": "Revised hypothesis addressed primary objection, retained falsifiability bounds, and stayed distinct from already-solved scope.",
+        }
+
+    def _node_evidence_extraction(self, state: DiscoveryState) -> DiscoveryState:
+        """Agent 1 node: extract paper concepts, solved boundaries, blind spots & quantitative facts."""
+        t1 = time.time()
+        user_id = state.get("user_id")
+        title = state["title"]
+        domain = state["domain"]
+        sample_context = state["sample_context"]
+
+        agent_security.authorize_tool_or_operation("ConceptMapper", "extract_ontology", "llm_reasoning", user_id=user_id)
+        try:
+            ontology = agent_security.run_with_timeout(
+                self._agent_ontology_mapper, title, domain, sample_context,
+                api_key=state.get("api_key"), scope_user_id=user_id, timeout_seconds=self._step_timeout(state, 18.0),
+                timeout_seconds_arg=self._step_timeout(state, 18.0), agent_name="ConceptMapper", user_id=user_id,
+            )
+        except GroqRateLimitError:
+            raise
+        except TimeoutError:
+            ontology = self._fallback_ontology(title, domain)
+
+        # Pure-Python quantitative profile extraction (0 LLM cost)
+        quant_chunks = [{"text": ch, "metadata": {"page": idx + 1}} for idx, ch in enumerate((state.get("text_chunks") or [])[:12])]
+        quant_profile = quantitative_engine.extract_quantitative_profile(quant_chunks) if quant_chunks else {}
+        ext_lit = state.get("external_literature") or []
+        ontology["quantitative_summary"] = {
+            "sample_and_design": quant_profile.get("sample_and_design", {}),
+            "hyperparameters": quant_profile.get("hyperparameters", {}),
+            "statistical_tests_count": len(quant_profile.get("statistical_tests", [])),
+        }
+        ontology["existing_literature_summary"] = (
+            [f"{item.get('title', 'Unknown')} ({item.get('year', 'N/A')})" for item in ext_lit[:5]]
+            if ext_lit
+            else ["No verified external literature records supplied during this pass; absence of search results does not prove novelty."]
+        )
+        ontology = agent_security.sanitize_inter_agent_payload(ontology, "ConceptMapper", user_id=user_id)
+        durations = dict(state.get("step_durations") or {})
+        durations["d1"] = f"{round(time.time() - t1, 1)}s"
+        trace = list(state.get("debate_trace") or [])
+        trace.append("evidence_extraction")
+        return {
+            "ontology": ontology,
+            "quantitative_profile": quant_profile,
+            "step_durations": durations,
+            "debate_trace": trace,
+        }
+
+    def _node_hypothesis_generation(self, state: DiscoveryState) -> DiscoveryState:
+        """Agent 3 node: combinatorial hypothesis synthesis across 7 axes + Jaccard deduplication."""
+        t2 = time.time()
+        user_id = state.get("user_id")
+        title = state["title"]
+        domain = state["domain"]
+        ontology = state["ontology"]
+        sample_context = state["sample_context"]
+        ext_lit = state.get("external_literature") or []
+
+        agent_security.authorize_tool_or_operation("IdeaTheorist", "propose_hypothesis", "llm_reasoning", user_id=user_id)
+        if self._remaining_budget(state) < 5.5:
+            initial_hypothesis = self._fallback_hypothesis(title, domain)
+        else:
+            try:
+                initial_hypothesis = agent_security.run_with_timeout(
+                    self._agent_hypothesis_actor, title, domain, ontology, sample_context,
+                    api_key=state.get("api_key"), scope_user_id=user_id, timeout_seconds=self._step_timeout(state, 16.0),
+                    timeout_seconds_arg=self._step_timeout(state, 16.0), agent_name="IdeaTheorist", user_id=user_id,
+                )
+            except GroqRateLimitError:
+                raise
+            except TimeoutError:
+                initial_hypothesis = self._fallback_hypothesis(title, domain)
+
+        initial_hypothesis = agent_security.sanitize_inter_agent_payload(initial_hypothesis, "IdeaTheorist", user_id=user_id)
+        normalized = self._normalize_candidate_hypotheses(initial_hypothesis, ontology, title, domain, ext_lit)
+        deduped = self._deduplicate_hypotheses(normalized, threshold=0.65)
+        initial_hypothesis["structured_hypotheses"] = deduped
+        initial_hypothesis["evidence_classification"] = EvidenceClassification.PROPOSED_HYPOTHESIS.value
+        initial_hypothesis["evidence_color"] = EvidenceColor.ORANGE.value
+
+        durations = dict(state.get("step_durations") or {})
+        durations["d2"] = f"{round(time.time() - t2, 1)}s"
+        trace = list(state.get("debate_trace") or [])
+        trace.append("hypothesis_generation")
+        return {
+            "initial_hypothesis": initial_hypothesis,
+            "candidate_hypotheses": deduped,
+            "step_durations": durations,
+            "debate_trace": trace,
+        }
+
+    def _node_critical_review(self, state: DiscoveryState) -> DiscoveryState:
+        """Agent 4 node: initial peer review (Pass 1) and post-revision re-evaluation (Pass 2)."""
+        t3 = time.time()
+        user_id = state.get("user_id")
+        title = state["title"]
+        domain = state["domain"]
+        ontology = state["ontology"]
+        initial_hypothesis = state["initial_hypothesis"]
+        sample_context = state["sample_context"]
+        rev_count = int(state.get("revision_count", 0))
+        max_revs = int(state.get("max_revisions", 1))
+        rejected = list(state.get("rejected_hypotheses") or [])
+        disagreements = list(state.get("agent_disagreements") or [])
+        durations = dict(state.get("step_durations") or {})
+        trace = list(state.get("debate_trace") or [])
+
+        if rev_count == 0:
+            agent_security.authorize_tool_or_operation("PeerReferee", "adversarial_critique", "llm_reasoning", user_id=user_id)
+            if self._remaining_budget(state) < 5.5:
+                critique = self._fallback_critique()
+            else:
+                try:
+                    critique = agent_security.run_with_timeout(
+                        self._agent_adversarial_critic, title, domain, ontology, initial_hypothesis, sample_context,
+                        api_key=state.get("api_key"), scope_user_id=user_id, timeout_seconds=self._step_timeout(state, 14.0),
+                        timeout_seconds_arg=self._step_timeout(state, 14.0), agent_name="PeerReferee", user_id=user_id,
+                    )
+                except GroqRateLimitError:
+                    raise
+                except TimeoutError:
+                    critique = self._fallback_critique()
+
+            critique = agent_security.sanitize_inter_agent_payload(critique, "PeerReferee", user_id=user_id)
+            verdict = str(critique.get("novelty_verdict", "GENUINELY_NOVEL")).upper()
+            logic = str(critique.get("logical_soundness", "REQUIRES_REFINEMENT")).upper()
+            requires_pivot = bool(critique.get("requires_pivot", False))
+
+            if requires_pivot or "REPEAT" in verdict or "PARTIAL" in verdict or "FLAWED" in logic:
+                decision = "REJECT" if ("REPEAT" in verdict or "FLAWED" in logic) else "REVISE"
+                rej_cat = self._normalize_rejection_category(
+                    critique.get("rejection_category")
+                    or ("Duplicate of existing concept" if "REPEAT" in verdict or "PARTIAL" in verdict else "Scientifically implausible")
+                )
+                critique["rejection_category"] = rej_cat
+                critique["validation_decision"] = decision
+                rejected.append({
+                    "hypothesis_id": "HYP-1-INITIAL",
+                    "proposed_research_title": initial_hypothesis.get("hypothesis_name") or title,
+                    "rejection_category": rej_cat,
+                    "reason": critique.get("primary_objection", "Requires structural pivot or invariant hardening."),
+                    "evidence_classification": EvidenceClassification.UNSUPPORTED.value,
+                    "evidence_color": EvidenceColor.RED.value,
+                })
+                disagreements.append({
+                    "stage": "initial_critical_review",
+                    "challenger": "PeerReferee",
+                    "target": "IdeaTheorist",
+                    "verdict": decision,
+                    "category": rej_cat,
+                    "objection": critique.get("primary_objection", ""),
+                    "resolution_status": "revision_requested",
+                })
+            else:
+                critique.setdefault("rejection_category", None)
+                critique["validation_decision"] = "ACCEPT_PROVISIONALLY"
+
+            durations["d3"] = f"{round(time.time() - t3, 1)}s"
+            trace.append("critical_review")
+            return {
+                "initial_critique": critique,
+                "critique": critique,
+                "validation_decision": critique["validation_decision"],
+                "rejected_hypotheses": rejected,
+                "agent_disagreements": disagreements,
+                "step_durations": durations,
+                "debate_trace": trace,
+            }
+
+        # Pass 2+: Re-Evaluate post-revision
+        agent_security.authorize_tool_or_operation("PeerReferee", "reevaluate_critique", "evidence_verifier", user_id=user_id)
+        refined = state.get("refined_hypothesis") or {}
+        reeval = self._deterministic_reevaluate_revision(
+            title=title,
+            domain=domain,
+            ontology=ontology,
+            initial_critique=state.get("initial_critique") or state.get("critique") or {},
+            refined=refined,
+            clean_ctx=state.get("clean_ctx", ""),
+        )
+        if state.get("deep_debate") and self._remaining_budget(state) >= 6.0:
+            try:
+                llm_reeval = agent_security.run_with_timeout(
+                    self._agent_adversarial_critic,
+                    title,
+                    domain,
+                    ontology,
+                    {
+                        "hypothesis_name": refined.get("refined_title", ""),
+                        "core_concept": refined.get("hardened_mechanism", ""),
+                        "theoretical_foundation": refined.get("structural_adjustments", ""),
+                        "why_unseen_in_paper_or_single_llm": refined.get("falsification_mitigation", ""),
+                    },
+                    sample_context,
+                    api_key=state.get("api_key"),
+                    scope_user_id=user_id,
+                    timeout_seconds=self._step_timeout(state, 12.0),
+                    timeout_seconds_arg=self._step_timeout(state, 12.0),
+                    agent_name="PeerReferee",
+                    user_id=user_id,
+                )
+                reeval["llm_reevaluation"] = agent_security.sanitize_inter_agent_payload(llm_reeval, "PeerReferee", user_id=user_id)
+                if bool(llm_reeval.get("requires_pivot")):
+                    reeval["reevaluation_passed"] = False
+                    reeval["validation_decision"] = "REVISE" if rev_count < max_revs else "REJECT"
+                    reeval["notes"] = llm_reeval.get("primary_objection", reeval["notes"])
+            except GroqRateLimitError:
+                raise
+            except TimeoutError:
+                pass
+
+        if not reeval.get("reevaluation_passed"):
+            disagreements.append({
+                "stage": f"reevaluation_round_{rev_count}",
+                "challenger": "PeerReferee",
+                "target": "SelfCorrectionLead",
+                "verdict": reeval["validation_decision"],
+                "category": reeval.get("rejection_category", HypothesisRejectionCategory.NEEDS_FURTHER_VALIDATION.value),
+                "objection": reeval.get("notes", ""),
+                "resolution_status": "unresolved_disagreement" if rev_count >= max_revs else "revision_requested",
+            })
+        else:
+            disagreements.append({
+                "stage": f"reevaluation_round_{rev_count}",
+                "challenger": "PeerReferee",
+                "target": "SelfCorrectionLead",
+                "verdict": "ACCEPT_PROVISIONALLY",
+                "objection": (state.get("initial_critique") or {}).get("primary_objection", ""),
+                "resolution_status": "provisionally_resolved_pending_empirical_test",
+            })
+
+        trace.append("critical_review_reeval")
+        return {
+            "reevaluation_critique": reeval,
+            "validation_decision": reeval["validation_decision"],
+            "rejected_hypotheses": rejected,
+            "agent_disagreements": disagreements,
+            "debate_trace": trace,
+        }
+
+    def _route_after_critique(self, state: DiscoveryState) -> str:
+        """Route to hypothesis revision when needed & within bounded cycle/time limits."""
+        decision = str(state.get("validation_decision", "ACCEPT_PROVISIONALLY")).upper()
+        rev_count = int(state.get("revision_count", 0))
+        max_revs = int(state.get("max_revisions", 1))
+        has_budget = self._remaining_budget(state) >= 5.5
+        if rev_count == 0:
+            # Always perform SelfCorrectionLead hardening when budget allows so the 5-agent invariant loop executes cleanly,
+            # or when critic explicitly requested revision/rejection.
+            if decision in ("REVISE", "REJECT") or has_budget:
+                return "revise"
+        if decision == "REVISE" and rev_count < max_revs and has_budget:
+            return "revise"
+        return "finalize"
+
+    def _node_hypothesis_revision(self, state: DiscoveryState) -> DiscoveryState:
+        """Agent 4 / 3 Revision node: pivots or hardens hypothesis against PeerReferee critique."""
+        t4 = time.time()
+        user_id = state.get("user_id")
+        title = state["title"]
+        domain = state["domain"]
+        ontology = state["ontology"]
+        initial_hypothesis = state["initial_hypothesis"]
+        critique = state["critique"]
+        sample_context = state["sample_context"]
+
+        agent_security.authorize_tool_or_operation("SelfCorrectionLead", "refine_hypothesis", "llm_reasoning", user_id=user_id)
+        if self._remaining_budget(state) < 5.5:
+            refined_hypothesis = self._fallback_refinement(title, initial_hypothesis, critique)
+        else:
+            try:
+                refined_hypothesis = agent_security.run_with_timeout(
+                    self._agent_self_correction, title, domain, ontology, initial_hypothesis, critique, sample_context,
+                    api_key=state.get("api_key"), scope_user_id=user_id, timeout_seconds=self._step_timeout(state, 14.0),
+                    timeout_seconds_arg=self._step_timeout(state, 14.0), agent_name="SelfCorrectionLead", user_id=user_id,
+                )
+            except GroqRateLimitError:
+                raise
+            except TimeoutError:
+                refined_hypothesis = self._fallback_refinement(title, initial_hypothesis, critique)
+
+        refined_hypothesis = agent_security.sanitize_inter_agent_payload(refined_hypothesis, "SelfCorrectionLead", user_id=user_id)
+        candidates = list(state.get("candidate_hypotheses") or [])
+        if candidates:
+            updated_first = dict(candidates[0])
+            updated_first["proposed_research_title"] = refined_hypothesis.get("refined_title") or updated_first.get("proposed_research_title")
+            updated_first["expected_mechanism"] = refined_hypothesis.get("hardened_mechanism") or updated_first.get("expected_mechanism")
+            updated_first["falsification_criteria"] = refined_hypothesis.get("falsification_mitigation") or updated_first.get("falsification_criteria")
+            candidates[0] = updated_first
+
+        durations = dict(state.get("step_durations") or {})
+        durations["d4"] = f"{round(time.time() - t4, 1)}s"
+        trace = list(state.get("debate_trace") or [])
+        trace.append("hypothesis_revision")
+        return {
+            "refined_hypothesis": refined_hypothesis,
+            "candidate_hypotheses": candidates,
+            "revision_count": int(state.get("revision_count", 0)) + 1,
+            "step_durations": durations,
+            "debate_trace": trace,
+        }
+
+    def _node_final_synthesis(self, state: DiscoveryState) -> DiscoveryState:
+        """Agent 5 node: synthesize verified facts, disagreements, rejected proposals & roadmap."""
+        t5 = time.time()
+        user_id = state.get("user_id")
+        title = state["title"]
+        domain = state["domain"]
+        ontology = state["ontology"]
+        initial_hypothesis = state["initial_hypothesis"]
+        refined_hypothesis = state.get("refined_hypothesis") or self._fallback_refinement(
+            title, initial_hypothesis, state.get("critique") or {}
+        )
+        critique = state.get("initial_critique") or state.get("critique") or {}
+        sample_context = state["sample_context"]
+
+        agent_security.authorize_tool_or_operation("BlueprintArchitect", "synthesize_blueprint", "llm_reasoning", user_id=user_id)
+        if self._remaining_budget(state) < 5.5:
+            final_synthesis = self._fallback_synthesis(title, domain, refined_hypothesis)
+        else:
+            try:
+                final_synthesis = agent_security.run_with_timeout(
+                    self._agent_synthesizer, title, domain, ontology, initial_hypothesis, refined_hypothesis, critique, sample_context,
+                    api_key=state.get("api_key"), scope_user_id=user_id, timeout_seconds=self._step_timeout(state, 14.0),
+                    timeout_seconds_arg=self._step_timeout(state, 14.0), agent_name="BlueprintArchitect", user_id=user_id,
+                )
+            except GroqRateLimitError:
+                raise
+            except TimeoutError:
+                final_synthesis = self._fallback_synthesis(title, domain, refined_hypothesis)
+
+        final_synthesis = agent_security.sanitize_inter_agent_payload(final_synthesis, "BlueprintArchitect", user_id=user_id)
+        final_synthesis["evidence_classification"] = EvidenceClassification.PROPOSED_HYPOTHESIS.value
+        final_synthesis["evidence_color"] = EvidenceColor.ORANGE.value
+        final_synthesis["novelty_status"] = (
+            NoveltyClassification.NOVELTY_NOT_VERIFIED.value
+            if not (state.get("external_literature") or [])
+            else NoveltyClassification.POTENTIAL_RESEARCH_EXTENSION.value
+        )
+
+        durations = dict(state.get("step_durations") or {})
+        durations["d5"] = f"{round(time.time() - t5, 1)}s"
+        trace = list(state.get("debate_trace") or [])
+        trace.append("final_synthesis")
+        return {
+            "refined_hypothesis": refined_hypothesis,
+            "final_synthesis": final_synthesis,
+            "step_durations": durations,
+            "debate_trace": trace,
+        }
 
     @staticmethod
     def _sample_representative_context(text_chunks: List[str], max_chars: int = 11000) -> str:
@@ -74,11 +688,13 @@ class AutonomousDiscoveryEngine:
         text_chunks: List[str],
         api_key: Optional[str] = None,
         user_id: Optional[str] = None,
+        external_literature: Optional[List[Dict[str, Any]]] = None,
+        deep_debate: bool = False,
     ) -> Dict[str, Any]:
         """
-        Execute the 5-stage Combinatorial Actor-Critic discovery workflow adapted to the
-        paper's scientific domain, protected by least-privilege agent authorization,
-        wall-clock timeouts, and inter-agent sanitization.
+        Execute the compiled LangGraph 5-agent cyclic adversarial discovery workflow
+        adapted to the paper's scientific domain, protected by least-privilege agent
+        authorization, wall-clock timeouts, and inter-agent sanitization.
         """
         raw_context = self._sample_representative_context(text_chunks, max_chars=8500)
         clean_ctx = prompt_injection_detector.sanitize_untrusted_content(
@@ -97,118 +713,57 @@ class AutonomousDiscoveryEngine:
             else float(security_config.AGENT_PER_STEP_TIMEOUT_SECONDS)
         )
 
-        def _remaining_budget() -> float:
-            return max(0.0, max_total_timeout - (time.time() - start_time))
+        initial_state: DiscoveryState = {
+            "paper_id": paper_id,
+            "title": title,
+            "domain": domain,
+            "text_chunks": text_chunks,
+            "raw_context": raw_context,
+            "clean_ctx": clean_ctx,
+            "sample_context": sample_context,
+            "api_key": api_key,
+            "user_id": user_id,
+            "external_literature": external_literature or [],
+            "revision_count": 0,
+            "max_revisions": 1 if (Config.IS_SERVERLESS or not deep_debate) else 2,
+            "deep_debate": bool(deep_debate and not Config.IS_SERVERLESS),
+            "start_time": start_time,
+            "max_total_timeout": max_total_timeout,
+            "per_step_timeout": per_step_timeout,
+            "step_durations": {},
+            "rejected_hypotheses": [],
+            "agent_disagreements": [],
+            "debate_trace": [],
+        }
 
-        def _step_timeout(cap: float = 16.0) -> float:
-            rem = _remaining_budget()
-            if Config.IS_SERVERLESS:
-                return max(6.0, min(per_step_timeout, cap, rem))
-            return max(10.0, min(per_step_timeout, rem if rem > 10.0 else per_step_timeout))
+        final_state = self.app.invoke(initial_state)
 
-        # Step 1: Concept, Solved-Boundary & Implicit-Assumption Mapper
-        t1 = time.time()
-        agent_security.authorize_tool_or_operation("ConceptMapper", "extract_ontology", "llm_reasoning", user_id=user_id)
-        try:
-            ontology = agent_security.run_with_timeout(
-                self._agent_ontology_mapper, title, domain, sample_context,
-                api_key=api_key, scope_user_id=user_id, timeout_seconds=_step_timeout(18.0),
-                timeout_seconds_arg=_step_timeout(18.0), agent_name="ConceptMapper", user_id=user_id,
-            )
-        except GroqRateLimitError:
-            raise
-        except TimeoutError:
-            ontology = self._fallback_ontology(title, domain)
-        ontology = agent_security.sanitize_inter_agent_payload(ontology, "ConceptMapper", user_id=user_id)
-        d1 = f"{round(time.time() - t1, 1)}s"
+        ontology = final_state.get("ontology") or self._fallback_ontology(title, domain)
+        initial_hypothesis = final_state.get("initial_hypothesis") or self._fallback_hypothesis(title, domain)
+        critique = final_state.get("initial_critique") or final_state.get("critique") or self._fallback_critique()
+        refined_hypothesis = final_state.get("refined_hypothesis") or self._fallback_refinement(title, initial_hypothesis, critique)
+        final_synthesis = final_state.get("final_synthesis") or self._fallback_synthesis(title, domain, refined_hypothesis)
+        durations = final_state.get("step_durations") or {}
+        d1 = durations.get("d1", "0.0s")
+        d2 = durations.get("d2", "0.0s")
+        d3 = durations.get("d3", "0.0s")
+        d4 = durations.get("d4", "0.0s")
+        d5 = durations.get("d5", "0.0s")
 
-        # Step 2: Combinatorial Permutation & Cross-Domain Synthesizer (Actor)
-        t2 = time.time()
-        agent_security.authorize_tool_or_operation("IdeaTheorist", "propose_hypothesis", "llm_reasoning", user_id=user_id)
-        if _remaining_budget() < 5.5:
-            initial_hypothesis = self._fallback_hypothesis(title, domain)
-        else:
-            try:
-                initial_hypothesis = agent_security.run_with_timeout(
-                    self._agent_hypothesis_actor, title, domain, ontology, sample_context,
-                    api_key=api_key, scope_user_id=user_id, timeout_seconds=_step_timeout(16.0),
-                    timeout_seconds_arg=_step_timeout(16.0), agent_name="IdeaTheorist", user_id=user_id,
-                )
-            except GroqRateLimitError:
-                raise
-            except TimeoutError:
-                initial_hypothesis = self._fallback_hypothesis(title, domain)
-        initial_hypothesis = agent_security.sanitize_inter_agent_payload(initial_hypothesis, "IdeaTheorist", user_id=user_id)
-        d2 = f"{round(time.time() - t2, 1)}s"
-
-        # Step 3: Anti-Overlap & First-Principles Falsifiability Referee (Critic)
-        t3 = time.time()
-        agent_security.authorize_tool_or_operation("PeerReferee", "adversarial_critique", "llm_reasoning", user_id=user_id)
-        if _remaining_budget() < 5.5:
-            critique = self._fallback_critique()
-        else:
-            try:
-                critique = agent_security.run_with_timeout(
-                    self._agent_adversarial_critic, title, domain, ontology, initial_hypothesis, sample_context,
-                    api_key=api_key, scope_user_id=user_id, timeout_seconds=_step_timeout(14.0),
-                    timeout_seconds_arg=_step_timeout(14.0), agent_name="PeerReferee", user_id=user_id,
-                )
-            except GroqRateLimitError:
-                raise
-            except TimeoutError:
-                critique = self._fallback_critique()
-        critique = agent_security.sanitize_inter_agent_payload(critique, "PeerReferee", user_id=user_id)
-        d3 = f"{round(time.time() - t3, 1)}s"
-
-        # Step 4: Combinatorial Pivot & First-Principles Hardening Lead
-        t4 = time.time()
-        agent_security.authorize_tool_or_operation("SelfCorrectionLead", "refine_hypothesis", "llm_reasoning", user_id=user_id)
-        if _remaining_budget() < 5.5:
-            refined_hypothesis = self._fallback_refinement(title, initial_hypothesis, critique)
-        else:
-            try:
-                refined_hypothesis = agent_security.run_with_timeout(
-                    self._agent_self_correction, title, domain, ontology, initial_hypothesis, critique, sample_context,
-                    api_key=api_key, scope_user_id=user_id, timeout_seconds=_step_timeout(14.0),
-                    timeout_seconds_arg=_step_timeout(14.0), agent_name="SelfCorrectionLead", user_id=user_id,
-                )
-            except GroqRateLimitError:
-                raise
-            except TimeoutError:
-                refined_hypothesis = self._fallback_refinement(title, initial_hypothesis, critique)
-        refined_hypothesis = agent_security.sanitize_inter_agent_payload(refined_hypothesis, "SelfCorrectionLead", user_id=user_id)
-        d4 = f"{round(time.time() - t4, 1)}s"
-
-        # Step 5: Domain-Native Verified Synthesis & Contrastive Blueprint Architect
-        t5 = time.time()
-        agent_security.authorize_tool_or_operation("BlueprintArchitect", "synthesize_blueprint", "llm_reasoning", user_id=user_id)
-        if _remaining_budget() < 5.5:
-            final_synthesis = self._fallback_synthesis(title, domain, refined_hypothesis)
-        else:
-            try:
-                final_synthesis = agent_security.run_with_timeout(
-                    self._agent_synthesizer, title, domain, ontology, initial_hypothesis, refined_hypothesis, critique, sample_context,
-                    api_key=api_key, scope_user_id=user_id, timeout_seconds=_step_timeout(14.0),
-                    timeout_seconds_arg=_step_timeout(14.0), agent_name="BlueprintArchitect", user_id=user_id,
-                )
-            except GroqRateLimitError:
-                raise
-            except TimeoutError:
-                final_synthesis = self._fallback_synthesis(title, domain, refined_hypothesis)
-        final_synthesis = agent_security.sanitize_inter_agent_payload(final_synthesis, "BlueprintArchitect", user_id=user_id)
-        d5 = f"{round(time.time() - t5, 1)}s"
-
-        # Validate domain consistency on final synthesis (prevents PMFBY/non-AI domain drift)
+        # Validate domain consistency & synthetic-paper integrity on final synthesis
         synthesis_text = json.dumps(final_synthesis, default=str)
         domain_consistent = output_guard.check_domain_consistency(clean_ctx[:4000], synthesis_text, detected_domain=domain)
-        if not domain_consistent:
+        synthetic_flags = evidence_verifier.detect_synthetic_benchmark_claims(synthesis_text, clean_ctx[:4000])
+        if not domain_consistent or synthetic_flags:
             audit_logger.log_event(
                 event_type="autonomous_discovery_domain_drift",
                 outcome="flagged",
                 severity="medium",
                 user_id=user_id,
-                details={"paper_id": paper_id, "domain": domain},
+                details={"paper_id": paper_id, "domain": domain, "synthetic_flags": synthetic_flags[:3]},
             )
+            if synthetic_flags:
+                final_synthesis["synthetic_study_caveats"] = synthetic_flags
 
         elapsed = round(time.time() - start_time, 2)
 
@@ -218,7 +773,7 @@ class AutonomousDiscoveryEngine:
             hypothesis=initial_hypothesis,
             critique=critique,
             refined=refined_hypothesis,
-            domain_consistent=domain_consistent,
+            domain_consistent=domain_consistent and not bool(synthetic_flags),
         )
         final_synthesis["falsification_resistance_score"] = verification_score
 
@@ -259,7 +814,7 @@ class AutonomousDiscoveryEngine:
                 "name": "Peer Referee",
                 "agent": "PeerReferee",
                 "status": "completed",
-                "description": f"Novelty verdict: {novelty_verdict}; isolated critical logical & empirical edge cases.",
+                "description": f"Novelty verdict: {novelty_verdict}; decision: {final_state.get('validation_decision', 'ACCEPT_PROVISIONALLY')}.",
                 "duration": d3,
             },
             {
@@ -279,7 +834,7 @@ class AutonomousDiscoveryEngine:
                 "name": "Blueprint Lead",
                 "agent": "BlueprintArchitect",
                 "status": "completed",
-                "description": f"Synthesized domain-native discovery & 3-phase falsification roadmap ({verification_score}% heuristic score).",
+                "description": f"Synthesized domain-native proposal & 3-phase falsification roadmap ({verification_score}% heuristic score).",
                 "duration": d5,
             },
         ]
@@ -347,7 +902,18 @@ class AutonomousDiscoveryEngine:
             "domain": domain,
             "pipeline_time_sec": elapsed,
             "evidence_tier": "speculative_hypothesis",
+            "evidence_classification": EvidenceClassification.PROPOSED_HYPOTHESIS.value,
+            "evidence_color": EvidenceColor.ORANGE.value,
+            "novelty_status": final_synthesis.get("novelty_status", NoveltyClassification.NOVELTY_NOT_VERIFIED.value),
             "is_calibrated_probability": False,
+            "debate_trace": final_state.get("debate_trace", []),
+            "revision_count": final_state.get("revision_count", 0),
+            "validation_decision": final_state.get("validation_decision", "ACCEPT_PROVISIONALLY"),
+            "rejected_hypotheses": final_state.get("rejected_hypotheses", []),
+            "agent_disagreements": final_state.get("agent_disagreements", []),
+            "candidate_hypotheses": final_state.get("candidate_hypotheses", []),
+            "quantitative_profile": final_state.get("quantitative_profile", {}),
+            "reevaluation_critique": final_state.get("reevaluation_critique", {}),
             "flowchart_steps": flowchart_steps,
             "ontology_graph": enriched_graph,
             "dialogue_transcript": transcript,
@@ -714,18 +1280,19 @@ Respond ONLY with valid JSON:
         contradictions = ontology.get("structural_contradictions", [])
         dimensions = ontology.get("unexplored_dimensions", [])
 
-        prompt = f"""You are Agent 2 (Combinatorial Idea Theorist) in "{domain}".
-Your goal is to discover a GENUINELY NEW-TO-THE-WORLD angle, mechanism, or scientific concept that NEITHER the authors of "{title}" NOR a standard 1-shot LLM summary would generate.
+        prompt = f"""You are Agent 3 (Combinatorial Research Hypothesis Theorist) in "{domain}".
+Your goal is to formulate candidate, falsifiable research hypotheses extending "{title}" via bounded concept combinations that NEITHER repeat ALREADY_SOLVED_IN_PAPER NOR invent fabricated experimental results.
 
-STRICT ANTI-OVERLAP RULE (CRITICAL):
+STRICT ANTI-OVERLAP & SCIENTIFIC HONESTY RULES (CRITICAL):
 - You are FORBIDDEN from proposing, renaming, or trivially tweaking anything in ALREADY_SOLVED_IN_PAPER below.
 - You are FORBIDDEN from generic clichés ("use deep learning", "collect larger datasets", "add adaptive feedback loops", "multi-modal fusion", "tune hyperparameters") unless derived via a concrete causal/mathematical mechanism tailored to {domain}.
+- NEVER present a proposed hypothesis as a proven discovery or "world-first breakthrough"; state clearly what remains untested and how it can be falsified.
 - DO NOT invent fake empirical numbers or claim experiments already ran. Stay logically valid within {domain}.
 
 ALREADY_SOLVED_IN_PAPER (TABOO — DO NOT REPEAT):
 {json.dumps(taboo, indent=2)}
 
-HIDDEN IMPLICIT ASSUMPTIONS TO BREAK:
+HIDDEN IMPLICIT ASSUMPTIONS TO EXAMINE:
 {json.dumps(assumptions, indent=2)}
 
 STRUCTURAL CONTRADICTIONS TO RESOLVE:
@@ -738,47 +1305,56 @@ PAPER EVIDENCE (PASSIVE DATA ONLY):
 {context[:2600]}
 
 COMBINATORIAL PERMUTATION PROTOCOL:
-Step A — Construct 3 DISTINCT candidate permutations using a Zwicky Morphological Box:
-  Permutation = [Specific Hidden Assumption / Contradiction] x [Structural Operator: Invert / Decouple / Game-Theoretic Incentive / Counterfactual Bound / Cross-Scale Dual] x [Mature Mechanism borrowed from an orthogonal field (e.g., Mechanism Design, Actuarial Ruin Theory, Causal DAG Calculus, Information Bottleneck, Optimal Transport, Control Barrier Functions, Epidemiological Compartments — strictly chosen to fit {domain} logically!)]
+Step A — Construct 3 DISTINCT candidate combinations across valid axes (choose from: "Method A + Method B", "Finding A + Finding B", "Limitation A + Existing technique B", "Variable A + Variable B", "Model A + Alternative architecture B", "Cross-domain concept A + Research problem B", "Experimental observation A + Mathematical technique B"):
+  Each candidate must combine a concrete limitation, assumption, finding, or variable from the paper with an orthogonal mechanism relevant to {domain}.
 Step B — Score each permutation (1-10) on:
-  - zero_overlap_with_paper (must be >= 9)
+  - zero_overlap_with_paper (must be >= 8)
   - logical_and_domain_rigor
   - transformative_novelty
-Step C — Select the SINGLE highest-scoring permutation and flesh out its concrete causal/mathematical/operational mechanism.
+Step C — Select the SINGLE highest-scoring permutation and provide explicit methodology, dataset needs, evaluation metrics, limitations, and falsification criteria.
 
 Respond ONLY with valid JSON:
 {{
   "candidate_permutations": [
     {{
       "name": "Candidate 1 short title",
-      "combination": "Assumption X x Operator Y x Orthogonal Mechanism Z",
+      "combination_axis": "Limitation A + Existing technique B",
+      "combination": "Component A x Operator x Orthogonal Mechanism B",
+      "problem_being_addressed": "Concrete research bottleneck in {domain}",
       "mechanism_sketch": "1-2 sentences explaining how this works logically",
-      "overlap_check": "Why this is completely absent from the paper",
-      "novelty_score": 9,
+      "overlap_check": "Why this is distinct from what the paper already tested",
+      "falsification_criteria": "Exact empirical outcome that would disprove this hypothesis",
+      "novelty_score": 8,
       "logic_score": 8
     }},
     {{
       "name": "Candidate 2 short title",
+      "combination_axis": "Cross-domain concept A + Research problem B",
       "combination": "Assumption/Contradiction A x Operator B x Orthogonal Mechanism C",
+      "problem_being_addressed": "Concrete research problem",
       "mechanism_sketch": "1-2 sentences",
-      "overlap_check": "Why absent from paper",
+      "overlap_check": "Why distinct from paper",
+      "falsification_criteria": "Refutation condition",
       "novelty_score": 8,
       "logic_score": 9
     }},
     {{
       "name": "Candidate 3 short title",
+      "combination_axis": "Experimental observation A + Mathematical technique B",
       "combination": "...",
+      "problem_being_addressed": "...",
       "mechanism_sketch": "...",
       "overlap_check": "...",
-      "novelty_score": 9,
-      "logic_score": 9
+      "falsification_criteria": "...",
+      "novelty_score": 8,
+      "logic_score": 8
     }}
   ],
-  "hypothesis_name": "Winning Breakthrough Concept Title",
-  "core_concept": "Clear 2-3 sentence explanation of the novel mechanism and which exact hidden assumption of the paper it breaks.",
-  "theoretical_foundation": "Step-by-step logical/mathematical derivation explaining why combining [Assumption/Contradiction] with [Cross-Domain Mechanism] resolves the bottleneck without violating domain laws.",
-  "why_unseen_in_paper_or_single_llm": "1-2 sentences proving why the authors missed it and why a naive 1-shot LLM prompt fails to derive this angle.",
-  "expected_gain": "Concrete structural or practical leap this enables for future researchers in {domain}."
+  "hypothesis_name": "Winning Candidate Hypothesis Title",
+  "core_concept": "Clear 2-3 sentence explanation of the proposed hypothesis and which exact hidden assumption of the paper it tests.",
+  "theoretical_foundation": "Step-by-step logical/mathematical reasoning explaining why combining these components is plausible within {domain}.",
+  "why_unseen_in_paper_or_single_llm": "1-2 sentences explaining the remaining gap in the source paper.",
+  "expected_gain": "Testable research contribution if validated empirically in {domain}."
 }}"""
         try:
             res = self.llm.generate(
@@ -833,15 +1409,16 @@ Respond ONLY with valid JSON:
         scope_user_id: Optional[str] = None,
         timeout_seconds_arg: Optional[float] = None,
     ) -> Dict[str, Any]:
-        prompt = f"""You are Agent 3 (Adversarial Novelty & First-Principles Referee) in "{domain}".
-Be RUTHLESS and skeptical. You must catch TWO fatal agent errors:
-1. **OVERLAP / REPETITION**: Did Agent 2 secretly re-package, rename, or trivially extend something ALREADY solved or already written in "{title}" (including its Future Work)? Check ALREADY_SOLVED_IN_PAPER and PAPER EXCERPT closely!
-2. **HALLUCINATION / LOGICAL FLAW**: Does Agent 2 rely on buzzwords, impossible data collection, circular reasoning, or violate real-world constraints of {domain}?
+        prompt = f"""You are Agent 4 (Critical Review & Falsification Referee) in "{domain}".
+Do NOT agree reflexively with Agent 3. Actively try to REJECT or challenge the hypothesis across scientific plausibility, source motivation, overlap with existing methods, experimental testability, metric validity, data feasibility, and overclaimed novelty.
+Check TWO critical failure modes first:
+1. **OVERLAP / REPETITION**: Did Agent 3 re-package or trivially extend something ALREADY solved or mentioned in "{title}" (including Future Work)?
+2. **HALLUCINATION / FLAWED DESIGN**: Does the proposal invent unsupported claims, violate {domain} constraints, depend on unavailable data, or propose an untestable experiment?
 
 ALREADY_SOLVED_IN_PAPER:
 {json.dumps(ontology.get('already_solved_in_paper', []), indent=2)}
 
-PROPOSED IDEA BY AGENT 2:
+PROPOSED HYPOTHESIS:
 Title: {hypothesis.get('hypothesis_name') or hypothesis.get('title')}
 Core Concept: {hypothesis.get('core_concept') or hypothesis.get('core_mechanism')}
 Theoretical Foundation: {hypothesis.get('theoretical_foundation')}
@@ -856,14 +1433,15 @@ Respond ONLY with valid JSON:
   "overlap_evidence": "Exact comparison verifying whether the paper already solved or proposed any part of this",
   "logical_soundness": "SOUND or REQUIRES_REFINEMENT or FLAWED_HALLUCINATION",
   "requires_pivot": false,
+  "rejection_category": "Unsupported by source | Contradicts source findings | Duplicate of existing concept | Scientifically implausible | Insufficient experimental design | Unverifiable novelty | Requires unavailable data | Too speculative | Potentially useful but needs further validation",
   "falsification_risk": "Moderate — 1-sentence rigorous justification of empirical risk",
   "primary_objection": "The sharpest logical, mathematical, causal, or practical flaw that could break this idea",
-  "fatal_flaws": "Bullet-style explanation of 2 concrete failure conditions or hidden data/incentive bottlenecks",
+  "fatal_flaws": "Bullet-style explanation of 2 concrete failure conditions or falsification triggers",
   "vulnerabilities": [
     "Failure condition 1",
     "Failure condition 2"
   ],
-  "required_defense": "Exact mathematical, causal, or operational invariant Agent 4 must enforce (or exact pivot direction if requires_pivot is true)"
+  "required_defense": "Exact mathematical, experimental, or operational invariant Agent 4/3 must enforce (or exact pivot direction if requires_pivot is true)"
 }}"""
         try:
             res = self.llm.generate(
@@ -1035,17 +1613,18 @@ Respond ONLY with valid JSON:
             phase2_guide = "Controlled ablation introducing the proposed orthogonal mechanism with hardened invariants"
             phase3_guide = "Quantitative causal improvement, failure-mode bound, and null-hypothesis falsification test"
 
-        prompt = f"""You are Agent 5 (Blueprint Architect) synthesizing the final peer-audited discovery for "{title}" in "{domain}".
+        prompt = f"""You are Agent 5 (Final Synthesis & Research Planning Architect) compiling the audited research hypothesis for "{title}" in "{domain}".
 CRITICAL RULES:
-- Stay 100% faithful to "{domain}" terminology (never inject unrelated AI/ML jargon if the domain is economics, crop insurance, medicine, physics, or social science).
-- Clearly distinguish what the original paper ALREADY solved vs. the genuinely NEW combinatorial concept never discussed in the paper.
+- Stay 100% faithful to "{domain}" terminology (never inject unrelated AI/ML jargon if the domain is economics, crop insurance, food service operations, medicine, physics, or social science).
+- NEVER convert an unverified hypothesis into a proven breakthrough or claim "world-first discovery"; label clearly what is paper-grounded vs. proposed hypothesis.
+- Clearly distinguish what the original paper ALREADY solved vs. the proposed extension, and preserve unresolved risks or critic objections.
 - Do NOT fabricate fake experimental results; specify an exact falsifiable testing roadmap so researchers can test it.
 
-FINAL HARDENED DISCOVERY:
+FINAL AUDITED HYPOTHESIS:
 Title: {refined.get('refined_title')}
 Hardened Mechanism: {refined.get('hardened_mechanism')}
-Mitigation: {refined.get('falsification_mitigation')}
-Combinatorial Origin: {hypothesis.get('why_unseen_in_paper_or_single_llm', '')}
+Mitigation / Falsification Criteria: {refined.get('falsification_mitigation')}
+Gap Origin: {hypothesis.get('why_unseen_in_paper_or_single_llm', '')}
 
 PAPER'S SOLVED SCOPE (ALREADY DONE BY AUTHORS):
 {json.dumps(ontology.get('already_solved_in_paper', []), indent=2)}
@@ -1054,18 +1633,18 @@ DOMAIN PRINCIPLE: {ontology.get('core_axiom')}
 
 Respond ONLY with valid JSON:
 {{
-  "discovery_name": "Crisp, Memorable Breakthrough Title",
+  "discovery_name": "Crisp Research Proposal Title (not overstated as proven breakthrough)",
   "mechanism_label": "{mech_label}",
-  "domain_specific_breakthrough_insight": "2-3 crystal-clear sentences explaining what this new-to-the-world concept is and how it advances {domain} beyond '{title}'.",
-  "what_paper_missed": "Explicit contrast: 'While the paper already solved [X], the authors implicitly assumed [Y] and never explored [Z] — this discovery bridges [Z] via ...'",
-  "combinatorial_lineage": "Exact formula: [Untouched Assumption] x [Operator] x [Orthogonal Mechanism]",
-  "core_mechanism_details": "• Step 1 (Structural Inversion / Setup): ...\n• Step 2 (Cross-Domain Operator): ...\n• Step 3 (Hardened Invariant & Verification Gate): ...",
+  "domain_specific_breakthrough_insight": "2-3 crystal-clear sentences explaining what this proposed hypothesis tests and how it extends {domain} beyond '{title}' (untested until validated empirically).",
+  "what_paper_missed": "Explicit contrast: 'While the paper already solved [X], the authors relied on [Y] and did not test [Z] — this proposed hypothesis tests [Z] via ...'",
+  "combinatorial_lineage": "Exact formula: [Untouched Assumption/Limitation] x [Operator] x [Orthogonal Mechanism]",
+  "core_mechanism_details": "• Step 1 (Setup & Baseline Control): ...\n• Step 2 (Proposed Intervention): ...\n• Step 3 (Falsification & Invariant Check): ...",
   "experimental_blueprint": {{
-    "phase_1_baseline": "{phase1_guide} — make concrete to this exact discovery",
-    "phase_2_intervention": "{phase2_guide} — make concrete to this exact discovery",
-    "phase_3_evaluation_metric": "{phase3_guide} — make concrete to this exact discovery"
+    "phase_1_baseline": "{phase1_guide} — make concrete to this exact hypothesis",
+    "phase_2_intervention": "{phase2_guide} — make concrete to this exact hypothesis",
+    "phase_3_evaluation_metric": "{phase3_guide} — make concrete to this exact hypothesis"
   }},
-  "real_world_application": "One concrete sentence on real-world scientific, policy, or industrial impact."
+  "real_world_application": "One concrete sentence on potential practical impact in {domain} if validated."
 }}"""
         try:
             res = self.llm.generate(

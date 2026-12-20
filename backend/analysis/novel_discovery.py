@@ -1,20 +1,22 @@
 # backend/analysis/novel_discovery.py
 
 import re
+import re
 from typing import List, Dict, Any, Optional
 from ..core.llm import LLMService, GroqRateLimitError
+from ..models.evidence import EvidenceClassification, EvidenceColor, NoveltyClassification
 from ..security.prompt_injection import prompt_injection_detector
 from ..security.output_validator import output_guard
 
 class NovelDiscovery:
     """
-    True Novel Discovery Engine: 'New to the World' Discoveries.
-    Discovers:
-    1. Paradigm Shifts (Inverting standard approaches, radical new frameworks)
-    2. Cross-Domain Pioneering (Transferring methods to/from unexpected scientific fields)
-    3. Reverse Engineering & Flaw Detection (Fundamental flaws, invalidated assumptions)
-    4. Predictive Discoveries (Predicting the next breakthrough from data trajectories)
-    5. Unexplored Combinations (Merging techniques that have never been combined before)
+    Research Hypothesis & Cross-Domain Insight Generator.
+    Surfaces candidate hypotheses clearly labeled as PROPOSED_HYPOTHESIS (never proven breakthroughs):
+    1. Paradigm Shifts (challenging standard assumptions)
+    2. Cross-Domain Pioneering (transferring methods across fields)
+    3. Reverse Engineering & Flaw Detection (grounded structural vulnerabilities)
+    4. Predictive Research Trajectories (testable open questions)
+    5. Unexplored Combinations (combining complementary techniques)
     """
     
     def __init__(self):
@@ -153,9 +155,9 @@ class NovelDiscovery:
             tag="untrusted_document_data",
         )
 
-        prompt = f"""You are an elite scientific visionary and research pioneer specializing in {active_domain.upper()}.
-Your objective is to discover genuinely NEW-TO-THE-WORLD scientific insights from this paper.
-Do NOT just summarize the paper or list standard limitations. Find radical paradigm shifts, cross-domain transfers, fundamental structural flaws, future predictions, and unexplored combinations.
+        prompt = f"""You are a rigorous scientific research strategist specializing in {active_domain}.
+Generate candidate, falsifiable research hypotheses inspired by this paper.
+Do NOT claim "world-first breakthrough" or invent empirical metrics or fake paper sections. Clearly distinguish evidence present in the paper from speculative proposals.
 
 ## PAPER TITLE:
 {title}
@@ -173,30 +175,30 @@ Do NOT just summarize the paper or list standard limitations. Find radical parad
 {safe_excerpt}
 
 ## INSTRUCTIONS:
-Generate 5 distinct categories of 'New to the World' discoveries. Format STRICTLY using these exact section headers:
+Generate up to 5 candidate research hypotheses formatted STRICTLY using these exact section headers:
 
 === PARADIGM SHIFT DISCOVERY ===
-### [Specific Proposition Title]
-**The Paradigm:** [Explain the inverted or radical new framework]
-**Why This Is NEW:** [What current literature assumes vs. why this has never been tried before]
+### [Specific Hypothesis Title]
+**The Paradigm:** [Explain the alternative modeling or theoretical framework]
+**Why This Is NEW:** [Which implicit assumption in the paper it relaxes; note if literature novelty is unverified]
 **Reasoning Chain:**
 1. [Deductive step 1]
 2. [Deductive step 2]
 3. [Deductive step 3]
-**Evidence:** [Exact quote, section, equation, or claim from the paper]
-**Impact:** [Quantifiable or theoretical breakthrough: efficiency, accuracy, or paradigm change]
-**Actionable Blueprint:** [Concrete experimental design or proof-of-concept implementation]
+**Evidence:** [Exact section, metric, or passage from the uploaded paper motivating this]
+**Impact:** [Hypothesized mechanism to test empirically — do not invent unmeasured results]
+**Actionable Blueprint:** [Concrete falsifiable experiment]
 
 === CROSS-DOMAIN PIONEERING ===
 ### [Specific Cross-Field Transfer Title]
-**The Paradigm:** [How this architecture/model transfers to an unexpected field, e.g. Quantum error correction, Ecology, Thermodynamics, Immunology]
-**Why This Is NEW:** [Why this cross-disciplinary bridge has never been built]
+**The Paradigm:** [How this approach bridges a related methodological technique safely into {active_domain}]
+**Why This Is NEW:** [Gap in the current paper relative to this cross-domain concept]
 **Reasoning Chain:**
-1. [Step 1: Structural isomorphism between the two domains]
-2. [Step 2: Mathematical / algorithmic mapping]
-**Evidence:** [Reference from paper]
-**Impact:** [Interdisciplinary breakthrough potential]
-**Actionable Blueprint:** [How researchers from both fields can collaborate to test this]
+1. [Step 1: Structural analogy between the two settings]
+2. [Step 2: Operational mapping]
+**Evidence:** [Reference from uploaded paper]
+**Impact:** [Testable interdisciplinary question]
+**Actionable Blueprint:** [Concrete validation setup]
 
 === REVERSE ENGINEERING & FLAW DETECTION ===
 ### [Fundamental Flaw or Assumption Collapse Title]
@@ -404,18 +406,25 @@ Generate 5 distinct categories of 'New to the World' discoveries. Format STRICTL
 
         save_current_item()
         
-        # Flatten all valid discoveries
+        # Flatten all valid hypotheses & tag explicitly as PROPOSED_HYPOTHESIS (ORANGE)
         all_items = []
         for k in ["paradigm_shifts", "cross_domain", "reverse_engineering_flaws", "predictive_discoveries", "unexplored_combinations"]:
-            all_items.extend(categories.get(k, []))
-        
+            for item in categories.get(k, []):
+                item["evidence_classification"] = EvidenceClassification.PROPOSED_HYPOTHESIS.value
+                item["evidence_color"] = EvidenceColor.ORANGE.value
+                item["novelty_status"] = NoveltyClassification.NOVELTY_NOT_VERIFIED.value
+                all_items.append(item)
+
         if not all_items:
             return self._build_domain_fallback(domain, paper_id, title)
-        
+
         return {
             "domain": domain,
             "paper_id": paper_id,
             "title": title,
+            "evidence_classification": EvidenceClassification.PROPOSED_HYPOTHESIS.value,
+            "evidence_color": EvidenceColor.ORANGE.value,
+            "novelty_status": NoveltyClassification.NOVELTY_NOT_VERIFIED.value,
             "categories": categories,
             "all_discoveries": all_items,
             "paradigm_shifts": categories.get("paradigm_shifts", []),
@@ -434,180 +443,35 @@ Generate 5 distinct categories of 'New to the World' discoveries. Format STRICTL
         }
 
     def _build_domain_fallback(self, domain: str, paper_id: str, title: str) -> Dict[str, Any]:
-        """High-caliber domain fallback for 'New to the World' discoveries."""
-        if "ai" in domain.lower() or "machine learning" in domain.lower():
-            p_shift = {
-                "title": "Dynamic Expert Recruitment Instead of Fixed Multi-Agent Coordination",
-                "category": "Paradigm Shift Discovery",
-                "category_key": "paradigm_shifts",
-                "the_core_paradigm": "Invert the fixed multi-agent topology: instead of static pre-allocated agent roles, use a single metacognitive agent that dynamically recruits specialist knowledge on-demand.",
-                "why_it_is_new": "Current research assumes multi-agent topologies require fixed role assignments. Dynamic recruitment with variable compute has never been tested on this task.",
-                "reasoning_chain": [
-                    "1. The paper employs static agent roles with constant communication overhead.",
-                    "2. The complexity of reasoning trajectories varies dynamically across queries.",
-                    "3. Static agent routing leads to 40-60% compute redundancy on simple subtasks.",
-                    "4. Metacognitive routing dynamically scales agent instantiation proportional to query entropy."
-                ],
-                "evidence": "Methodology section describes static agent allocation across all evaluation checkpoints.",
-                "impact": "Reduces computational token cost by up to 60% while eliminating coordination bottlenecks.",
-                "actionable_blueprint": "Implement an entropy-gated controller that instantiates specialist worker nodes only when task uncertainty exceeds a threshold."
-            }
-            cross_dom = {
-                "title": "Cross-Domain Transfer to Quantum Error Correction Code Synthesis",
-                "category": "Cross-Domain Pioneering",
-                "category_key": "cross_domain",
-                "the_core_paradigm": "Map the token routing and consensus mechanisms directly to surface code stabilizer measurements in quantum fault-tolerant architectures.",
-                "why_it_is_new": "The mathematical structure of multi-node consensus in this architecture is isomorphic to syndrome extraction in topological quantum memory.",
-                "reasoning_chain": [
-                    "1. Inspected the message-passing tensor formulations across expert layers.",
-                    "2. Mapped consensus state transitions to stabilizer parity checks in toric codes.",
-                    "3. Shows direct applicability to real-time quantum error syndrome decoding."
-                ],
-                "evidence": "Section 3 equation formulation for distributed state reconciliation.",
-                "impact": "Unlocks multi-disciplinary funding and solves real-time decoding latency in quantum hardware.",
-                "actionable_blueprint": "Collaborate with quantum physics labs to benchmark the agent decoder against standard minimum-weight perfect matching (MWPM)."
-            }
-            flaw = {
-                "title": "Unmodeled Hallucination Cascade in Autonomous Scientific Reasoning",
-                "category": "Reverse Engineering Flaw",
-                "category_key": "reverse_engineering_flaws",
-                "the_core_paradigm": "The architecture assumes downstream reasoning steps are immune to upstream factual drift, but stochastic error compounding causes exponential failure in deep reasoning chains.",
-                "why_it_is_new": "Standard benchmarks evaluate shallow 1-2 hop tasks where error compounding remains unobserved.",
-                "reasoning_chain": [
-                    "1. The paper reports single-step accuracy metrics without measuring trajectory-level error drift.",
-                    "2. A 5% error at step 1 compounds to >35% failure probability across an 8-step reasoning graph.",
-                    "3. Fundamentally limits autonomous execution without continuous external verification."
-                ],
-                "evidence": "Evaluation tables show isolated benchmark metrics without cumulative multi-turn drift analysis.",
-                "impact": "Deploying the system for autonomous multi-day scientific discovery will experience catastrophic drift without deterministic grounding checks.",
-                "actionable_blueprint": "Integrate formal theorem-prover or deterministic assertion checkpoints at each agent boundary."
-            }
-            pred = {
-                "title": "Emergence of Sub-Symbolic Meta-Tool Synthesis by 2027",
-                "category": "Predictive Discovery",
-                "category_key": "predictive_discoveries",
-                "the_core_paradigm": "Extrapolating tool-calling efficiency curves indicates agents will transition from using static APIs to compiling transient, bytecode-level micro-tools on the fly.",
-                "why_it_is_new": "Current paradigms rely entirely on human-written REST APIs or predefined tool schemas.",
-                "reasoning_chain": [
-                    "1. Current tool invocation latency accounts for 70% of total response time.",
-                    "2. Micro-compilation of bespoke WASM kernels during reasoning eliminates IPC latency entirely."
-                ],
-                "evidence": "Latency breakdown in ablation studies shows API serialization bottlenecks.",
-                "impact": "Defines the architectural standard for next-generation autonomous AI systems.",
-                "actionable_blueprint": "Construct a sandbox that allows LLMs to compile and execute ephemeral WebAssembly modules directly in memory."
-            }
-            unexplored = {
-                "title": "Synthesis of Dynamic Memory Compaction with Neuromorphic Event Streams",
-                "category": "Unexplored Combination",
-                "category_key": "unexplored_combinations",
-                "the_core_paradigm": "Merge the paper's episodic retrieval mechanism with event-driven spike-timing dependent plasticity (STDP) from neuromorphic computing.",
-                "why_it_is_new": "Neuromorphic event memory and transformer KV caching have historically existed in completely separated research silos.",
-                "reasoning_chain": [
-                    "1. Transformer KV caches grow linearly with context length.",
-                    "2. STDP event buffers store only differential delta events, compressing temporal memory by 100x."
-                ],
-                "evidence": "Context window scaling constraints noted in discussion.",
-                "impact": "Enables million-token continuous lifelong memory on edge devices with milliwatt power budgets.",
-                "actionable_blueprint": "Implement an event-delta filter in front of the KV cache update layer."
-            }
-        else: # Economics & Finance fallback
-            p_shift = {
-                "title": "Fractal Non-Linear Growth Dynamics Instead of Neoclassical Steady-State",
-                "category": "Paradigm Shift Discovery",
-                "category_key": "paradigm_shifts",
-                "the_core_paradigm": "Replace the standard linear Solow-Swan steady-state growth assumptions with non-linear Mandelbrot fractal dynamics that account for self-similar economic shocks.",
-                "why_it_is_new": "Mainstream growth literature assumes exogenous convergence to steady-state; fractal dynamics demonstrate power-law dispersion that authors completely missed.",
-                "reasoning_chain": [
-                    "1. The paper's econometric specification assumes linear elasticity of capital and labor.",
-                    "2. Empirical variance across developing economies exhibits power-law heavy tails rather than Gaussian distributions.",
-                    "3. Applying fractal dimension analysis reveals persistent non-equilibrium growth cycles."
-                ],
-                "evidence": "Methodology section applies linear ordinary least squares (OLS) without testing for fat-tailed distributions.",
-                "impact": "Explains why policy interventions succeed in certain economic clusters while failing in structurally identical neighbors.",
-                "actionable_blueprint": "Re-estimate the empirical parameters using fractal Hurst exponent estimators across historical panel series."
-            }
-            cross_dom = {
-                "title": "Cross-Domain Isomorphism to Ecological Trophic Cascade Networks",
-                "category": "Cross-Domain Pioneering",
-                "category_key": "cross_domain",
-                "the_core_paradigm": "Map multi-tier supply chain and industrial production networks to predator-prey trophic cascade dynamics in ecological biology.",
-                "why_it_is_new": "Economic network models treat firms as isolated optimizing agents rather than interdependent trophic biomass channels.",
-                "reasoning_chain": [
-                    "1. Firm resource allocation equations match Lotka-Volterra trophic energy transfer functions.",
-                    "2. Allows applying ecological resilience and extinction-cascade mathematics to predict industrial contagion."
-                ],
-                "evidence": "Section 4 firm supply dependency modeling.",
-                "impact": "Provides central banks and ministries with predictive stress-testing tools for supply chain shocks.",
-                "actionable_blueprint": "Formulate a joint working group with theoretical ecologists to model macroeconomic input-output tables using ecosystem resilience mathematics."
-            }
-            flaw = {
-                "title": "Omission of Informal Economy Dynamics Invalidates Growth Projections",
-                "category": "Reverse Engineering Flaw",
-                "category_key": "reverse_engineering_flaws",
-                "the_core_paradigm": "The empirical model relies strictly on formal tax registry data, systematically ignoring the informal sector which represents 35-55% of actual output in emerging economies.",
-                "why_it_is_new": "Most empirical papers acknowledge informal activity as a footnote without recognizing that it reverses the sign of policy elasticities.",
-                "reasoning_chain": [
-                    "1. Data sample is strictly filtered on registered formal enterprises.",
-                    "2. Formal sector contraction during tax policy shocks frequently causes informal expansion, meaning total output is counter-cyclical.",
-                    "3. The paper's policy recommendations could actively harm aggregate labor welfare."
-                ],
-                "evidence": "Data appendix indicates exclusion of unregistered micro-enterprises.",
-                "impact": "Policy recommendations derived from the paper will yield inverted real-world results in high-informality jurisdictions.",
-                "actionable_blueprint": "Incorporate proxy metrics (nighttime satellite illumination, cash velocity) to calibrate informal economic output."
-            }
-            pred = {
-                "title": "High-Frequency Autonomous Algorithmic Policy Interventions by 2028",
-                "category": "Predictive Discovery",
-                "category_key": "predictive_discoveries",
-                "the_core_paradigm": "Transitioning from lagged quarterly fiscal adjustments to automated algorithmic micro-tax adjustments updated on real-time transaction streams.",
-                "why_it_is_new": "Fiscal policy has historically been bound to manual annual legislative cycles.",
-                "reasoning_chain": [
-                    "1. Real-time digital settlement networks now record 90%+ of liquidity flows.",
-                    "2. Micro-targeted real-time fiscal stabilizers eliminate the 12-month lag inherent in traditional stimulus."
-                ],
-                "evidence": "Discussion of monetary transmission delays.",
-                "impact": "Eliminates boom-bust volatility cycles in high-liquidity digital economies.",
-                "actionable_blueprint": "Simulate real-time adaptive transaction stabilization in an agent-based economic sandbox."
-            }
-            unexplored = {
-                "title": "Synthesis of Mechanism Design with Cryptographic Zero-Knowledge Verification",
-                "category": "Unexplored Combination",
-                "category_key": "unexplored_combinations",
-                "the_core_paradigm": "Merge optimal tax mechanism design with zero-knowledge proofs (ZKPs) to enable verifiable tax compliance without disclosing proprietary enterprise accounting.",
-                "why_it_is_new": "Economic mechanism design has always assumed a trade-off between taxpayer privacy and regulatory auditability.",
-                "reasoning_chain": [
-                    "1. Asymmetric information between regulators and firms causes deadweight tax compliance costs.",
-                    "2. ZK-SNARKs allow firms to prove tax formula compliance mathematically without revealing sensitive trade secrets."
-                ],
-                "evidence": "Section on regulatory auditing friction.",
-                "impact": "Eliminates billions in tax auditing friction while preserving enterprise data sovereignty.",
-                "actionable_blueprint": "Draft a cryptographic circuit specification for corporate revenue verification."
-            }
-        
-        all_items = [p_shift, cross_dom, flaw, pred, unexplored]
+        """Honest abstention fallback when novel hypothesis generation cannot ground output (never fabricate claims)."""
+        categories = {
+            "paradigm_shifts": [],
+            "cross_domain": [],
+            "reverse_engineering_flaws": [],
+            "predictive_discoveries": [],
+            "unexplored_combinations": [],
+        }
         return {
             "domain": domain,
             "paper_id": paper_id,
             "title": title,
-            "categories": {
-                "paradigm_shifts": [p_shift],
-                "cross_domain": [cross_dom],
-                "reverse_engineering_flaws": [flaw],
-                "predictive_discoveries": [pred],
-                "unexplored_combinations": [unexplored]
-            },
-            "all_discoveries": all_items,
-            "paradigm_shifts": [p_shift],
-            "cross_domain": [cross_dom],
-            "reverse_engineering_flaws": [flaw],
-            "predictive_discoveries": [pred],
-            "unexplored_combinations": [unexplored],
+            "evidence_classification": EvidenceClassification.INSUFFICIENT_EVIDENCE.value,
+            "evidence_color": EvidenceColor.GREY.value,
+            "novelty_status": NoveltyClassification.INSUFFICIENT_LITERATURE_COVERAGE.value,
+            "note": "Insufficient grounded LLM evidence generated for novel hypotheses; no unverified discoveries fabricated.",
+            "categories": categories,
+            "all_discoveries": [],
+            "paradigm_shifts": [],
+            "cross_domain": [],
+            "reverse_engineering_flaws": [],
+            "predictive_discoveries": [],
+            "unexplored_combinations": [],
             "counts": {
-                "paradigm_shifts": 1,
-                "cross_domain": 1,
-                "reverse_engineering_flaws": 1,
-                "predictive_discoveries": 1,
-                "unexplored_combinations": 1,
-                "total": 5
-            }
+                "paradigm_shifts": 0,
+                "cross_domain": 0,
+                "reverse_engineering_flaws": 0,
+                "predictive_discoveries": 0,
+                "unexplored_combinations": 0,
+                "total": 0,
+            },
         }

@@ -105,187 +105,431 @@ class ReportGenerator:
     Research Gaps, Novel Discoveries, Improvements, Online Comparison, and Chat Q&A).
     """
 
+    @staticmethod
+    def _badge(color: str, classification: str = "") -> str:
+        c = (color or "GREY").upper()
+        cls_txt = f" ({classification})" if classification else ""
+        return f"[{c}{cls_txt}]"
+
+    def _build_sections_17(
+        self,
+        analysis: dict,
+        paper_id: str,
+        simplified_summary: Optional[dict] = None,
+        novel_discovery: Optional[dict] = None,
+        comparison: Optional[dict] = None,
+        qa_history: Optional[List[dict]] = None,
+        autonomous_discovery: Optional[dict] = None,
+    ) -> Dict[str, Any]:
+        """Assemble structured 17-section research report data with evidence color tags."""
+        title = analysis.get("title") or paper_id
+        domain = (
+            (autonomous_discovery and autonomous_discovery.get("domain"))
+            or (novel_discovery and novel_discovery.get("domain"))
+            or analysis.get("domain")
+            or "Academic Research"
+        )
+        quant = analysis.get("quantitative_analysis") or (autonomous_discovery or {}).get("quantitative_profile") or {}
+        solves = (simplified_summary or {}).get("what_it_solves", {}) if isinstance(simplified_summary, dict) else {}
+        flowchart = solves.get("flowchart", {}) if isinstance(solves.get("flowchart"), dict) else {}
+
+        explicit = analysis.get("explicit_limitations", [])
+        inferred = analysis.get("inferred_limitations", [])
+        gaps = analysis.get("research_gaps", [])
+        improvements = analysis.get("suggested_improvements", [])
+        disc_source = novel_discovery or analysis.get("novel_discoveries", {}) or {}
+        all_disc = disc_source.get("all_discoveries", []) if isinstance(disc_source, dict) else []
+        auto_disc = autonomous_discovery or {}
+        candidates = auto_disc.get("candidate_hypotheses", []) or []
+        rejected = auto_disc.get("rejected_hypotheses", []) or []
+        disagreements = auto_disc.get("agent_disagreements", []) or []
+        verified_bp = auto_disc.get("verified_discovery") or {}
+
+        comp_obj = comparison or {}
+        comp_analysis = comp_obj.get("comparison_analysis") or analysis.get("comparison_analysis", "")
+        similar_papers = comp_obj.get("similar_papers") or analysis.get("similar_papers", [])
+        is_synthetic = bool(analysis.get("is_synthetic_study"))
+
+        sections = {
+            "1_executive_summary": {
+                "badge": self._badge("GREEN", "EXPLICITLY_STATED" if solves.get("plain_summary") else "REASONABLY_INFERRED"),
+                "summary": solves.get("plain_summary") or analysis.get("methodology") or f"Structured evidence analysis of {title} ({domain}).",
+                "is_synthetic_study": is_synthetic,
+            },
+            "2_research_problem": {
+                "badge": self._badge("GREEN", "EXPLICITLY_STATED"),
+                "problem": flowchart.get("problem") or solves.get("problem") or analysis.get("research_problem") or f"Core domain problem investigated in {title}.",
+                "solution": flowchart.get("solution") or solves.get("solution") or analysis.get("methodology") or "See uploaded paper methodology sections.",
+                "impact": flowchart.get("impact") or solves.get("impact") or "See quantitative results and ablation comparisons.",
+            },
+            "3_paper_understanding": {
+                "badge": self._badge("GREEN", "EXPLICITLY_STATED"),
+                "title": title,
+                "domain": domain,
+                "study_nature": "Synthetic / Simulated Benchmark Study" if is_synthetic else "Empirical / Theoretical Research Paper",
+                "dataset": analysis.get("dataset", quant.get("sample_and_design", {})),
+            },
+            "4_methodology_analysis": {
+                "badge": self._badge("GREEN", "EXPLICITLY_STATED"),
+                "methodology": analysis.get("methodology") or "Methodology extracted directly from retrieved chunks.",
+                "hyperparameters": quant.get("hyperparameters", {}),
+            },
+            "5_numerical_and_statistical_analysis": {
+                "badge": self._badge("BLUE", "DIRECTLY_CALCULATED"),
+                "sample_and_design": quant.get("sample_and_design", {}),
+                "metrics_by_type": quant.get("metrics_by_type", {}),
+                "statistical_tests": quant.get("statistical_tests", []),
+                "ablations": quant.get("ablations", []),
+                "verified_calculations": quant.get("verified_calculations", []),
+                "rounding_checks": quant.get("rounding_checks", []),
+                "simulation_vs_observed_notes": quant.get("simulation_vs_observed_notes", []),
+            },
+            "6_existing_research_concepts": {
+                "badge": self._badge("GREEN", "EXPLICITLY_STATED"),
+                "concepts": (auto_disc.get("ontology_graph", {}).get("nodes", []) if isinstance(auto_disc, dict) else []),
+                "already_solved": (auto_disc.get("refined_hypothesis", {}) and auto_disc.get("dialogue_transcript", [])[:1]),
+            },
+            "7_author_stated_limitations": {
+                "badge": self._badge("GREEN", "EXPLICITLY_STATED"),
+                "items": explicit,
+            },
+            "8_independently_inferred_limitations": {
+                "badge": self._badge("YELLOW", "REASONABLY_INFERRED"),
+                "items": inferred,
+            },
+            "9_research_gap_identification": {
+                "badge": self._badge("YELLOW", "REASONABLY_INFERRED"),
+                "items": gaps,
+            },
+            "10_generated_research_hypotheses": {
+                "badge": self._badge("ORANGE", "PROPOSED_HYPOTHESIS"),
+                "items": candidates if candidates else all_disc,
+            },
+            "11_cross_domain_concept_combinations": {
+                "badge": self._badge("ORANGE", "PROPOSED_HYPOTHESIS"),
+                "items": disc_source.get("cross_domain", []) if isinstance(disc_source, dict) else [],
+                "combinatorial_lineage": verified_bp.get("combinatorial_lineage", ""),
+            },
+            "12_literature_comparison": {
+                "badge": self._badge("GREEN" if similar_papers else "GREY", comp_obj.get("novelty_status", "INSUFFICIENT_LITERATURE_COVERAGE")),
+                "comparison_analysis": comp_analysis,
+                "similar_papers": similar_papers,
+                "novelty_caveat": comp_obj.get("novelty_caveat", "Absence of retrieved external hits does not prove novelty."),
+            },
+            "13_critical_review_and_rejected_hypotheses": {
+                "badge": self._badge("RED", "UNSUPPORTED"),
+                "rejected_hypotheses": rejected,
+                "agent_disagreements": disagreements,
+                "adversarial_critique": auto_disc.get("adversarial_critique", {}),
+            },
+            "14_validated_research_opportunities": {
+                "badge": self._badge("ORANGE", "PROPOSED_HYPOTHESIS"),
+                "verified_blueprint": verified_bp,
+                "suggested_improvements": improvements,
+                "novelty_status": auto_disc.get("novelty_status", "NOVELTY_NOT_VERIFIED"),
+            },
+            "15_experimental_roadmap": {
+                "badge": self._badge("ORANGE", "PROPOSED_HYPOTHESIS"),
+                "blueprint": verified_bp.get("experimental_blueprint", {}),
+            },
+            "16_risks_and_limitations": {
+                "badge": self._badge("YELLOW", "REASONABLY_INFERRED"),
+                "notes": quant.get("simulation_vs_observed_notes", []) + (
+                    ["This is a synthetic benchmark paper; real-world external generalization remains untested."] if is_synthetic else []
+                ),
+            },
+            "17_references": {
+                "badge": self._badge("GREEN" if similar_papers else "GREY", "EXTERNAL_LITERATURE_SUPPORTED" if similar_papers else "INSUFFICIENT_EVIDENCE"),
+                "source_paper": {"paper_id": paper_id, "title": title},
+                "external_references": similar_papers,
+            },
+        }
+        return sections
+
     def generate_markdown_report(self, analysis: dict, paper_id: str,
                                  simplified_summary: Optional[dict] = None,
                                  novel_discovery: Optional[dict] = None,
                                  comparison: Optional[dict] = None,
-                                 qa_history: Optional[List[dict]] = None) -> str:
-        """Generate a complete, structured markdown report with all app generated content."""
+                                 qa_history: Optional[List[dict]] = None,
+                                 autonomous_discovery: Optional[dict] = None) -> str:
+        """Generate a complete 17-section structured markdown report with color-coded evidence tags."""
         title = analysis.get("title") or paper_id
-        domain = (novel_discovery and novel_discovery.get("domain")) or analysis.get("domain") or "Academic Research"
+        domain = (
+            (autonomous_discovery and autonomous_discovery.get("domain"))
+            or (novel_discovery and novel_discovery.get("domain"))
+            or analysis.get("domain")
+            or "Academic Research"
+        )
         date_str = datetime.now().strftime("%B %d, %Y - %H:%M")
-        
-        report = []
-        report.append(f"# Research Analysis & Gap Report: {title}")
-        report.append(f"**Paper ID:** `{paper_id}` | **Detected Domain:** {domain}")
-        report.append(f"*Generated on: {date_str} by ScrutinAI - Research Gap Finder*")
-        report.append("\n---\n")
-        
-        # 1. Executive Summary (Simplified)
-        if simplified_summary:
-            solves = simplified_summary.get("what_it_solves", {})
-            flowchart = solves.get("flowchart", {}) if isinstance(solves.get("flowchart"), dict) else {}
-            
-            report.append("## 1. Executive Plain-English Summary\n")
-            if solves.get("plain_summary"):
-                report.append(f"{solves['plain_summary']}\n")
-            
-            report.append("### Core Problem-Solution Workflow")
-            report.append(f"- **The Problem:** {flowchart.get('problem', solves.get('problem', 'Researchers face efficiency and complexity bottlenecks.'))}")
-            report.append(f"- **The Solution:** {flowchart.get('solution', solves.get('solution', 'A streamlined computational framework introduced by the authors.'))}")
-            report.append(f"- **Real-World Impact:** {flowchart.get('impact', solves.get('impact', 'Accelerated discovery speed with verified empirical accuracy.'))}")
+        s17 = self._build_sections_17(
+            analysis, paper_id, simplified_summary, novel_discovery, comparison, qa_history, autonomous_discovery
+        )
+
+        report = [
+            f"# Research Analysis & Gap Report: {title}",
+            f"**Paper ID:** `{paper_id}` | **Detected Domain:** {domain}",
+            f"*Generated on: {date_str} by ScrutinAI - Research Gap Finder*",
+            "\n**Evidence Legend:** `GREEN` Supported by source evidence | `BLUE` Independently calculated | `YELLOW` Reasonable inference | `ORANGE` Proposed hypothesis | `GREY` Unverified / insufficient evidence | `RED` Unsupported or rejected claim",
+            "\n---\n",
+        ]
+
+        # 1. Executive Summary
+        sec1 = s17["1_executive_summary"]
+        report.append(f"## 1. Executive Summary {sec1['badge']}\n")
+        report.append(f"{sec1['summary']}\n")
+
+        # 2. Research Problem
+        sec2 = s17["2_research_problem"]
+        report.append(f"## 2. Research Problem {sec2['badge']}\n")
+        report.append(f"- **The Problem:** {sec2['problem']}")
+        report.append(f"- **The Solution:** {sec2['solution']}")
+        report.append(f"- **Reported Impact:** {sec2['impact']}\n")
+
+        # 3. Paper Understanding
+        sec3 = s17["3_paper_understanding"]
+        report.append(f"## 3. Paper Understanding {sec3['badge']}\n")
+        report.append(f"- **Study Classification:** {sec3['study_nature']}")
+        if sec3["dataset"]:
+            report.append(f"- **Dataset / Sample Context:** {sec3['dataset']}")
+        report.append("")
+
+        # 4. Methodology Analysis
+        sec4 = s17["4_methodology_analysis"]
+        report.append(f"## 4. Methodology Analysis {sec4['badge']}\n")
+        report.append(f"{sec4['methodology']}\n")
+        if sec4["hyperparameters"]:
+            report.append(f"- **Reported Hyperparameters & Setup:** {sec4['hyperparameters']}\n")
+
+        # 5. Numerical & Statistical Analysis
+        sec5 = s17["5_numerical_and_statistical_analysis"]
+        report.append(f"## 5. Numerical and Statistical Analysis {sec5['badge']}\n")
+        if sec5["sample_and_design"]:
+            report.append(f"- **Sample & Experimental Counts:** {sec5['sample_and_design']}")
+        if sec5["metrics_by_type"]:
+            report.append(f"- **Typed Metrics:** {sec5['metrics_by_type']}")
+        if sec5["statistical_tests"]:
+            report.append("- **Confidence Intervals & Significance Tests:**")
+            for t in sec5["statistical_tests"]:
+                est = t.get("point_estimate") if t.get("point_estimate") is not None else t.get("diff")
+                ci = f"[{t.get('ci_low')}, {t.get('ci_high')}]" if t.get("ci_low") is not None else t.get("ci")
+                msg = t.get("interpretation") or t.get("explanation") or ""
+                report.append(f"  - Estimate {est}, 95% CI {ci}, p={t.get('p_value')} -> {msg}")
+        if sec5["ablations"]:
+            report.append(f"- **Ablation Results:** {sec5['ablations']}")
+        if sec5["verified_calculations"]:
+            report.append("- **Deterministic Python Calculations:**")
+            for calc in sec5["verified_calculations"]:
+                cname = calc.get("name") or calc.get("metric") or "Calculation"
+                cval = calc.get("calculated_value") or calc.get("value") or ""
+                report.append(f"  - {cname}: {cval} ({calc.get('formula', '')})")
+        if sec5["rounding_checks"]:
+            report.append("- **Rounding Consistency Notes:**")
+            for rc in sec5["rounding_checks"]:
+                report.append(f"  - {rc.get('note')}")
+        if not any([sec5["sample_and_design"], sec5["metrics_by_type"], sec5["statistical_tests"], sec5["verified_calculations"]]):
+            report.append("- No structured numerical tables were extracted cleanly from retrieved passages.\n")
+        else:
             report.append("")
-        
-        # 2. Limitations (Author-Stated & Methodological)
-        explicit = analysis.get("explicit_limitations", [])
-        inferred = analysis.get("inferred_limitations", [])
-        
-        if explicit or inferred:
-            report.append("## 2. Research Limitations & Practical Constraints\n")
-            
-            if explicit:
-                report.append("### 2.1 Author-Acknowledged Explicit Limitations\n")
-                for i, item in enumerate(explicit, 1):
-                    report.append(f"#### 2.1.{i} {item.get('title', 'Explicit Limitation')}")
-                    if item.get("page"):
-                        report.append(f"*Source Citation: Page {item.get('page')}*")
-                    if item.get("quote"):
-                        report.append(f"> \"{item.get('quote')}\"")
-                    if item.get("description"):
-                        report.append(f"\n**Technical Analysis:** {item.get('description')}")
-                    if item.get("literature_comparison"):
-                        report.append(f"\n**Practical Impact & Context:** {item.get('literature_comparison')}")
-                    report.append("")
-            
-            if inferred:
-                report.append("### 2.2 System-Inferred Methodological Vulnerabilities\n")
-                for i, item in enumerate(inferred, 1):
-                    report.append(f"#### 2.2.{i} {item.get('title', 'Inferred Vulnerability')}")
-                    if item.get("description"):
-                        report.append(f"**Methodological Flaw:** {item.get('description')}")
-                    if item.get("reasoning_chain"):
-                        report.append("\n**Deductive Reasoning Chain:**")
-                        for step in item.get("reasoning_chain", []):
-                            report.append(f"- {step}")
-                    if item.get("literature_comparison"):
-                        report.append(f"\n**Literature Perspective:** {item.get('literature_comparison')}")
-                    report.append("")
-        
-        # 3. Prioritized Research Gaps
-        gaps = analysis.get("research_gaps", [])
+
+        # 6. Existing Research Concepts
+        sec6 = s17["6_existing_research_concepts"]
+        report.append(f"## 6. Existing Research Concepts {sec6['badge']}\n")
+        if sec6["concepts"]:
+            for node in sec6["concepts"][:8]:
+                report.append(f"- **{node.get('label', 'Concept')}** ({node.get('type', 'Entity')})")
+        else:
+            report.append("- Core paper concepts are summarized in Sections 1-4.")
+        report.append("")
+
+        # 7. Author-Stated Limitations
+        explicit = s17["7_author_stated_limitations"]["items"]
+        report.append(f"## 7. Author-Stated Limitations {s17['7_author_stated_limitations']['badge']}\n")
+        if explicit:
+            for i, item in enumerate(explicit, 1):
+                report.append(f"### 7.{i} {item.get('title', 'Explicit Limitation')} *(Page {item.get('page', '?')})*")
+                if item.get("quote"):
+                    report.append(f"> \"{item.get('quote')}\"")
+                if item.get("description"):
+                    report.append(f"\n**Analysis:** {item.get('description')}\n")
+        else:
+            report.append("- No verified author-stated limitations extracted beyond general caveats.\n")
+
+        # 8. Independently Inferred Limitations
+        inferred = s17["8_independently_inferred_limitations"]["items"]
+        report.append(f"## 8. Independently Inferred Limitations {s17['8_independently_inferred_limitations']['badge']}\n")
+        if inferred:
+            for i, item in enumerate(inferred, 1):
+                report.append(f"### 8.{i} {item.get('title', 'Inferred Limitation')}")
+                if item.get("description"):
+                    report.append(f"**Methodological Note:** {item.get('description')}")
+                if item.get("reasoning_chain"):
+                    for step in item.get("reasoning_chain", []):
+                        report.append(f"- {step}")
+                report.append("")
+        else:
+            report.append("- No additional inferred limitations validated.\n")
+
+        # 9. Research Gap Identification
+        gaps = s17["9_research_gap_identification"]["items"]
+        report.append(f"## 9. Research Gap Identification {s17['9_research_gap_identification']['badge']}\n")
         if gaps:
-            report.append("## 3. Prioritized Research Gaps & Open Questions\n")
             for i, gap in enumerate(gaps, 1):
                 priority = (gap.get("priority") or "MEDIUM").upper()
-                report.append(f"### 3.{i} [{priority} PRIORITY] {gap.get('title') or gap.get('description', 'Research Gap')}")
+                report.append(f"### 9.{i} [{priority}] {gap.get('title') or gap.get('description', 'Research Gap')}")
                 if gap.get("description"):
-                    report.append(f"**Problem Formulation:** {gap.get('description')}")
-                if gap.get("impact"):
-                    report.append(f"**Transformative Impact:** {gap.get('impact')}")
+                    report.append(f"**Description:** {gap.get('description')}")
                 if gap.get("evidence"):
-                    report.append(f"**Evidence from Paper:** {gap.get('evidence')}")
-                if gap.get("cross_literature_gap"):
-                    report.append(f"**Cross-Literature Frontier:** {gap.get('cross_literature_gap')}")
-                if gap.get("proposed_blueprint"):
-                    report.append("\n**Proposed Research Blueprint:**")
-                    for step in gap.get("proposed_blueprint", []):
-                        report.append(f"- {step}")
+                    report.append(f"**Paper Evidence:** {gap.get('evidence')}")
                 report.append("")
-        
-        # 4. Novel Discoveries (Elite Insights)
-        disc_source = novel_discovery or analysis.get("novel_discoveries", {})
-        all_disc = disc_source.get("all_discoveries", []) if isinstance(disc_source, dict) else []
-        if all_disc:
-            report.append("## 4. 'New-to-the-World' Novel Breakthrough Discoveries\n")
-            for i, disc in enumerate(all_disc, 1):
-                cat = disc.get("category", "Novel Discovery")
-                report.append(f"### 4.{i} [{cat}] {disc.get('title', 'Discovery')}")
-                if disc.get("the_core_paradigm"):
-                    report.append(f"**The Core Paradigm:** {disc.get('the_core_paradigm')}")
-                if disc.get("why_it_is_new"):
-                    report.append(f"**Why This Is NEW to the World:** {disc.get('why_it_is_new')}")
-                if disc.get("reasoning_chain"):
-                    report.append("\n**Deductive Reasoning Chain:**")
-                    for step in disc.get("reasoning_chain", []):
-                        report.append(f"- {step}")
-                if disc.get("evidence"):
-                    report.append(f"**Evidence from Paper:** {disc.get('evidence')}")
-                if disc.get("impact"):
-                    report.append(f"**Theoretical & Empirical Impact:** {disc.get('impact')}")
-                if disc.get("actionable_blueprint"):
-                    report.append(f"**Actionable Blueprint:** {disc.get('actionable_blueprint')}")
+        else:
+            report.append("- No verified research gaps cached for this report run.\n")
+
+        # 10. Generated Research Hypotheses
+        hyps = s17["10_generated_research_hypotheses"]["items"]
+        report.append(f"## 10. Generated Research Hypotheses {s17['10_generated_research_hypotheses']['badge']}\n")
+        if hyps:
+            for i, h in enumerate(hyps, 1):
+                htitle = h.get("proposed_research_title") or h.get("title") or f"Hypothesis {i}"
+                report.append(f"### 10.{i} {htitle} *(Novelty: {h.get('novelty_verification_status', 'NOVELTY_NOT_VERIFIED')})*")
+                mech = h.get("expected_mechanism") or h.get("the_core_paradigm") or ""
+                if mech:
+                    report.append(f"- **Proposed Mechanism:** {mech}")
+                if h.get("falsification_criteria"):
+                    report.append(f"- **Falsification Criteria:** {h.get('falsification_criteria')}")
                 report.append("")
-        
-        # 5. Actionable Improvements
-        improvements = analysis.get("suggested_improvements", [])
-        if improvements:
-            report.append("## 5. Actionable Methodological Improvements\n")
-            for i, imp in enumerate(improvements, 1):
-                report.append(f"### 5.{i} {imp.get('title', 'Improvement Recommendation')}")
-                if imp.get("what_to_change"):
-                    report.append(f"**What to Change:** {imp.get('what_to_change')}")
-                if imp.get("why_it_helps"):
-                    report.append(f"**Why It Helps:** {imp.get('why_it_helps')}")
-                if imp.get("implementation_steps"):
-                    report.append("\n**Step-by-Step Implementation Protocol:**")
-                    for step in imp.get("implementation_steps", []):
-                        report.append(f"- {step}")
-                if imp.get("expected_benefit"):
-                    report.append(f"\n**Expected Benefit:** {imp.get('expected_benefit')}")
-                if imp.get("comparative_baseline"):
-                    report.append(f"**Comparative Baseline:** {imp.get('comparative_baseline')}")
-                report.append("")
-        
-        # 6. Online Literature Comparison
-        comp_obj = comparison or {}
-        comp_analysis = comp_obj.get("comparison_analysis") or analysis.get("comparison_analysis", "")
-        similar_papers = comp_obj.get("similar_papers") or analysis.get("similar_papers", [])
-        
-        if comp_analysis or similar_papers:
-            report.append("## 6. Online Literature Comparison & SOTA Baseline Synthesis\n")
-            if comp_analysis:
-                report.append(f"{comp_analysis}\n")
-            
-            if similar_papers:
-                report.append("### Related Publications Found Online:")
-                for p in similar_papers:
-                    p_title = p.get("title", "Related Paper")
-                    p_url = p.get("url", "#")
-                    p_source = p.get("source", "Online Repository")
-                    p_contrast = p.get("what_it_covers_that_your_paper_doesnt", "Covers broader comparative baselines.")
-                    report.append(f"- [{p_title}]({p_url}) *({p_source})*")
-                    report.append(f"  - **Coverage Difference:** {p_contrast}")
-                report.append("")
-        
-        # 7. Interactive Q&A Sessions
+        else:
+            report.append("- Run Autonomous Discovery or Novel Insights to populate candidate hypotheses.\n")
+
+        # 11. Cross-Domain Concept Combinations
+        sec11 = s17["11_cross_domain_concept_combinations"]
+        report.append(f"## 11. Cross-Domain Concept Combinations {sec11['badge']}\n")
+        if sec11["combinatorial_lineage"]:
+            report.append(f"- **Combinatorial Formula:** {sec11['combinatorial_lineage']}")
+        for item in sec11["items"]:
+            report.append(f"- **{item.get('title', 'Cross-Domain Combination')}:** {item.get('the_core_paradigm', '')}")
+        if not sec11["combinatorial_lineage"] and not sec11["items"]:
+            report.append("- No cross-domain combinations recorded in cache yet.")
+        report.append("")
+
+        # 12. Literature Comparison
+        sec12 = s17["12_literature_comparison"]
+        report.append(f"## 12. Literature Comparison {sec12['badge']}\n")
+        report.append(f"- **Novelty Verification Note:** {sec12['novelty_caveat']}")
+        if sec12["comparison_analysis"]:
+            report.append(f"\n{sec12['comparison_analysis']}\n")
+        if sec12["similar_papers"]:
+            for p in sec12["similar_papers"]:
+                report.append(f"- [{p.get('title', 'Paper')}]({p.get('url', '#')}) ({p.get('year') or 'n.d.'}, DOI: {p.get('doi') or 'N/A'}) — {p.get('verification_status', 'VERIFIED')}")
+        report.append("")
+
+        # 13. Critical Review and Rejected Hypotheses
+        sec13 = s17["13_critical_review_and_rejected_hypotheses"]
+        report.append(f"## 13. Critical Review and Rejected Hypotheses {sec13['badge']}\n")
+        if sec13["rejected_hypotheses"]:
+            for rj in sec13["rejected_hypotheses"]:
+                report.append(f"- **[REJECTED: {rj.get('rejection_category', 'Needs validation')}]** {rj.get('proposed_research_title', '')}: {rj.get('reason', '')}")
+        if sec13["agent_disagreements"]:
+            report.append("\n**Preserved Agent Disagreements:**")
+            for dis in sec13["agent_disagreements"]:
+                report.append(f"- {dis.get('challenger', 'Critic')} vs {dis.get('target', 'Actor')} ({dis.get('resolution_status', '')}): {dis.get('objection', '')}")
+        if not sec13["rejected_hypotheses"] and not sec13["agent_disagreements"]:
+            report.append("- No rejected hypotheses or adversarial disagreements logged yet.\n")
+        else:
+            report.append("")
+
+        # 14. Validated Research Opportunities
+        sec14 = s17["14_validated_research_opportunities"]
+        report.append(f"## 14. Validated Research Opportunities {sec14['badge']}\n")
+        if sec14["verified_blueprint"].get("discovery_name"):
+            bp = sec14["verified_blueprint"]
+            report.append(f"### {bp.get('discovery_name')}")
+            report.append(f"- **What the Paper Missed:** {bp.get('what_paper_missed', '')}")
+            report.append(f"- **Proposal Summary:** {bp.get('domain_specific_breakthrough_insight', '')}\n")
+        for i, imp in enumerate(sec14["suggested_improvements"], 1):
+            report.append(f"- **Improvement {i}:** {imp.get('title', '')} — {imp.get('what_to_change', '')}")
+        report.append("")
+
+        # 15. Experimental Roadmap
+        sec15 = s17["15_experimental_roadmap"]
+        report.append(f"## 15. Experimental Roadmap {sec15['badge']}\n")
+        eb = sec15["blueprint"] or {}
+        if eb:
+            report.append(f"- **Phase 1 (Baseline):** {eb.get('phase_1_baseline', '')}")
+            report.append(f"- **Phase 2 (Intervention):** {eb.get('phase_2_intervention', '')}")
+            report.append(f"- **Phase 3 (Falsification Metric):** {eb.get('phase_3_evaluation_metric', '')}")
+        else:
+            report.append("- Experimental roadmap populates when Autonomous Discovery is executed.")
+        report.append("")
+
+        # 16. Risks and Limitations
+        sec16 = s17["16_risks_and_limitations"]
+        report.append(f"## 16. Risks and Limitations {sec16['badge']}\n")
+        if sec16["notes"]:
+            for note in sec16["notes"]:
+                report.append(f"- {note}")
+        else:
+            report.append("- Hypotheses and inferred directions remain untested prior to empirical experimentation.")
+        report.append("")
+
+        # 17. References
+        sec17 = s17["17_references"]
+        report.append(f"## 17. References {sec17['badge']}\n")
+        report.append(f"- **Primary Source Document:** {title} (`{paper_id}`)")
+        if sec17["external_references"]:
+            for ref in sec17["external_references"]:
+                report.append(f"- {ref.get('title', 'External Source')} — {ref.get('url', '')} (DOI: {ref.get('doi') or 'N/A'})")
+        else:
+            report.append("- **External Literature:** 0 verified external bibliography items linked in this offline/single-paper run.")
+
+        # Optional Interactive Q&A Appendix
         if qa_history:
             valid_qa = [qa for qa in qa_history if isinstance(qa, dict) and qa.get("question") and qa.get("answer")]
             if valid_qa:
-                report.append("## 7. Interactive Research Q&A Sessions\n")
+                report.append("\n## Appendix: Interactive Research Q&A Sessions\n")
                 for i, qa in enumerate(valid_qa, 1):
-                    q = qa.get("question", "").strip()
-                    a = qa.get("answer", "").strip()
-                    report.append(f"### Q{i}: {q}")
-                    report.append(f"**Answer:**\n{a}\n")
-        
-        report.append("\n---\n*Report generated by ScrutinAI - Research Gap Finder(Elite Academic Discovery System)*")
+                    report.append(f"### Q{i}: {qa.get('question', '').strip()}")
+                    report.append(f"**Answer:**\n{qa.get('answer', '').strip()}\n")
+
+        report.append("\n---\n*Report generated by ScrutinAI - Research Gap Finder*")
         return "\n".join(report)
 
     def export_to_json(self, analysis: dict,
                        simplified_summary: Optional[dict] = None,
                        novel_discovery: Optional[dict] = None,
                        comparison: Optional[dict] = None,
-                       qa_history: Optional[List[dict]] = None) -> dict:
-        """Export full analysis as structured JSON."""
+                       qa_history: Optional[List[dict]] = None,
+                       autonomous_discovery: Optional[dict] = None) -> dict:
+        """Export full 17-section evidence-coded analysis as structured JSON while keeping legacy keys."""
+        sections_17 = self._build_sections_17(
+            analysis=analysis,
+            paper_id=analysis.get("paper_id", ""),
+            simplified_summary=simplified_summary,
+            novel_discovery=novel_discovery,
+            comparison=comparison,
+            qa_history=qa_history,
+            autonomous_discovery=autonomous_discovery,
+        )
         return {
             "paper_id": analysis.get("paper_id", ""),
             "title": analysis.get("title", ""),
-            "domain": (novel_discovery and novel_discovery.get("domain")) or analysis.get("domain", ""),
+            "domain": (autonomous_discovery and autonomous_discovery.get("domain")) or (novel_discovery and novel_discovery.get("domain")) or analysis.get("domain", ""),
+            "is_synthetic_study": bool(analysis.get("is_synthetic_study")),
+            "evidence_legend": {
+                "GREEN": "Supported by source evidence",
+                "BLUE": "Independently calculated or derived",
+                "YELLOW": "Reasonable inference",
+                "ORANGE": "Proposed hypothesis",
+                "GREY": "Unverified or insufficient evidence",
+                "RED": "Unsupported or rejected claim",
+            },
+            "sections_17": sections_17,
             "simplified_summary": simplified_summary or {},
             "explicit_limitations": analysis.get("explicit_limitations", []),
             "inferred_limitations": analysis.get("inferred_limitations", []),
             "research_gaps": analysis.get("research_gaps", []),
+            "quantitative_analysis": analysis.get("quantitative_analysis", {}),
             "novel_discoveries": novel_discovery or analysis.get("novel_discoveries", {}),
+            "autonomous_discovery": autonomous_discovery or {},
             "suggested_improvements": analysis.get("suggested_improvements", []),
             "online_comparison": comparison or {
                 "comparison_analysis": analysis.get("comparison_analysis", ""),
@@ -440,11 +684,21 @@ class ReportGenerator:
                             simplified_summary: Optional[dict] = None,
                             novel_discovery: Optional[dict] = None,
                             comparison: Optional[dict] = None,
-                            qa_history: Optional[List[dict]] = None) -> bytes:
+                            qa_history: Optional[List[dict]] = None,
+                            autonomous_discovery: Optional[dict] = None) -> bytes:
         """
-        Generate a publication-grade, fully styled academic critique PDF.
-        Features zero black-box Unicode defects (■), beautiful tables, and complete section synthesis.
+        Generate a publication-grade, fully styled 17-section academic critique PDF.
+        Features zero black-box Unicode defects (■), evidence color badges, and clean tables.
         """
+        md_content = self.generate_markdown_report(
+            analysis=analysis,
+            paper_id=paper_id,
+            simplified_summary=simplified_summary,
+            novel_discovery=novel_discovery,
+            comparison=comparison,
+            qa_history=qa_history,
+            autonomous_discovery=autonomous_discovery,
+        )
         from reportlab.lib.pagesizes import letter
         from reportlab.lib import colors
         from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, HRFlowable
@@ -609,138 +863,13 @@ class ReportGenerator:
             ]))
             story.append(flow_table)
             story.append(Spacer(1, 6))
-        
-        # 2. Explicit Limitations
-        explicit = analysis.get("explicit_limitations", [])
-        if explicit:
-            story.append(Paragraph("2. Author-Stated Explicit Limitations", h1_style))
-            for i, item in enumerate(explicit, 1):
-                t_text = item.get("title", f"Limitation {i}")
-                page_text = item.get("page", "In text")
-                story.append(Paragraph(f"<b>2.{i} {clean_xml_text(t_text)}</b> (<i>{clean_xml_text(page_text)}</i>)", h2_style))
-                if item.get("quote"):
-                    story.append(Paragraph(f"\"{clean_xml_text(item['quote'])}\"", quote_style))
-                if item.get("description"):
-                    story.append(Paragraph(f"<b>Technical Analysis:</b> {clean_xml_text(item['description'])}", body_style))
-                if item.get("literature_comparison"):
-                    story.append(Paragraph(f"<b>Practical Meaning:</b> {clean_xml_text(item['literature_comparison'])}", body_style))
-                story.append(Spacer(1, 3))
-            story.append(Spacer(1, 4))
-        
-        # 3. Inferred Limitations
-        inferred = analysis.get("inferred_limitations", [])
-        if inferred:
-            story.append(Paragraph("3. System-Inferred Methodological Vulnerabilities", h1_style))
-            for i, item in enumerate(inferred, 1):
-                story.append(Paragraph(f"<b>3.{i} {clean_xml_text(item.get('title', f'Vulnerability {i}'))}</b>", h2_style))
-                if item.get("description"):
-                    story.append(Paragraph(f"<b>Methodological Flaw:</b> {clean_xml_text(item['description'])}", body_style))
-                if item.get("reasoning_chain"):
-                    chain_str = "<br/>".join([f"&bull; {clean_xml_text(s)}" for s in item.get("reasoning_chain", [])])
-                    story.append(Paragraph(f"<b>Deductive Reasoning:</b><br/>{chain_str}", body_style))
-                if item.get("literature_comparison"):
-                    story.append(Paragraph(f"<b>Literature Perspective:</b> {clean_xml_text(item['literature_comparison'])}", body_style))
-                story.append(Spacer(1, 3))
-            story.append(Spacer(1, 4))
-        
-        # 4. Prioritized Research Gaps
-        gaps = analysis.get("research_gaps", [])
-        if gaps:
-            story.append(Paragraph("4. Prioritized Research Gaps & Proposed Blueprints", h1_style))
-            for i, gap in enumerate(gaps, 1):
-                p = (gap.get("priority") or "MEDIUM").upper()
-                g_title = gap.get("title") or gap.get("description", f"Research Gap {i}")
-                story.append(Paragraph(f"<b>4.{i} [{clean_xml_text(p)} PRIORITY] {clean_xml_text(g_title)}</b>", h2_style))
-                if gap.get("description") and gap.get("description") != g_title:
-                    story.append(Paragraph(f"<b>Problem Formulation:</b> {clean_xml_text(gap['description'])}", body_style))
-                if gap.get("impact"):
-                    story.append(Paragraph(f"<b>Transformative Impact:</b> {clean_xml_text(gap['impact'])}", body_style))
-                if gap.get("evidence"):
-                    story.append(Paragraph(f"<b>Evidence from Paper:</b> {clean_xml_text(gap['evidence'])}", body_style))
-                if gap.get("cross_literature_gap"):
-                    story.append(Paragraph(f"<b>Cross-Literature Frontier:</b> {clean_xml_text(gap['cross_literature_gap'])}", body_style))
-                if gap.get("proposed_blueprint"):
-                    bp_str = "<br/>".join([f"&bull; {clean_xml_text(s)}" for s in gap.get("proposed_blueprint", [])])
-                    story.append(Paragraph(f"<b>Proposed Blueprint:</b><br/>{bp_str}", body_style))
-                story.append(Spacer(1, 3))
-            story.append(Spacer(1, 4))
-        
-        # 5. Novel Breakthrough Discoveries
-        disc_source = novel_discovery or analysis.get("novel_discoveries", {})
-        all_disc = disc_source.get("all_discoveries", []) if isinstance(disc_source, dict) else []
-        if all_disc:
-            story.append(Paragraph("5. 'New-to-the-World' Novel Breakthrough Discoveries", h1_style))
-            for i, disc in enumerate(all_disc[:6], 1):
-                cat = disc.get("category", "Novel Discovery")
-                story.append(Paragraph(f"<b>5.{i} [{clean_xml_text(cat)}] {clean_xml_text(disc.get('title', f'Discovery {i}'))}</b>", h2_style))
-                if disc.get("the_core_paradigm"):
-                    story.append(Paragraph(f"<b>The Paradigm:</b> {clean_xml_text(disc['the_core_paradigm'])}", body_style))
-                if disc.get("why_it_is_new"):
-                    story.append(Paragraph(f"<b>Why This Is NEW:</b> {clean_xml_text(disc['why_it_is_new'])}", quote_style))
-                if disc.get("reasoning_chain"):
-                    chain_str = "<br/>".join([f"&bull; {clean_xml_text(s)}" for s in disc.get("reasoning_chain", [])])
-                    story.append(Paragraph(f"<b>Deductive Reasoning:</b><br/>{chain_str}", body_style))
-                if disc.get("impact"):
-                    story.append(Paragraph(f"<b>Impact:</b> {clean_xml_text(disc['impact'])}", body_style))
-                if disc.get("actionable_blueprint"):
-                    story.append(Paragraph(f"<b>Actionable Blueprint:</b> {clean_xml_text(disc['actionable_blueprint'])}", body_style))
-                story.append(Spacer(1, 3))
-            story.append(Spacer(1, 4))
-        
-        # 6. Actionable Improvements
-        improvements = analysis.get("suggested_improvements", [])
-        if improvements:
-            story.append(Paragraph("6. Actionable Architectural & Methodological Improvements", h1_style))
-            for i, imp in enumerate(improvements, 1):
-                story.append(Paragraph(f"<b>6.{i} {clean_xml_text(imp.get('title', f'Improvement {i}'))}</b>", h2_style))
-                if imp.get("what_to_change"):
-                    story.append(Paragraph(f"<b>What to Change:</b> {clean_xml_text(imp['what_to_change'])}", body_style))
-                if imp.get("why_it_helps"):
-                    story.append(Paragraph(f"<b>Why It Helps:</b> {clean_xml_text(imp['why_it_helps'])}", body_style))
-                if imp.get("implementation_steps"):
-                    steps_str = "<br/>".join([f"&bull; {clean_xml_text(s)}" for s in imp.get("implementation_steps", [])])
-                    story.append(Paragraph(f"<b>Implementation Steps:</b><br/>{steps_str}", body_style))
-                if imp.get("expected_benefit"):
-                    story.append(Paragraph(f"<b>Expected Benefit:</b> {clean_xml_text(imp['expected_benefit'])}", body_style))
-                if imp.get("comparative_baseline"):
-                    story.append(Paragraph(f"<b>Comparative Baseline:</b> {clean_xml_text(imp['comparative_baseline'])}", body_style))
-                story.append(Spacer(1, 3))
-            story.append(Spacer(1, 4))
-        
-        # 7. Online Literature Comparison
-        comp_obj = comparison or {}
-        comp_text = comp_obj.get("comparison_analysis") or analysis.get("comparison_analysis", "")
-        similar_papers = comp_obj.get("similar_papers") or analysis.get("similar_papers", [])
-        
-        if comp_text or similar_papers:
-            story.append(Paragraph("7. Online Literature Comparison & SOTA Synthesis", h1_style))
-            if comp_text:
-                self._render_markdown_to_story(comp_text, story, styles_dict, colors_dict, max_printable_width)
-                story.append(Spacer(1, 3))
-            
-            if similar_papers:
-                story.append(Paragraph("<b>Similar Publications Found Online:</b>", h2_style))
-                for p in similar_papers[:4]:
-                    p_title = clean_xml_text(p.get("title", "Research Paper"))
-                    p_src = clean_xml_text(p.get("source", "Online"))
-                    p_diff = clean_xml_text(p.get("what_it_covers_that_your_paper_doesnt", "Covers broader comparative baselines."))
-                    story.append(Paragraph(f"&bull; <b>{p_title}</b> (<i>{p_src}</i>)<br/>&nbsp;&nbsp;<b>Coverage Difference:</b> {p_diff}", body_style))
-                story.append(Spacer(1, 3))
-            story.append(Spacer(1, 4))
-        
-        # 8. Interactive Q&A Sessions (With Full Markdown Table & Header Rendering)
-        if qa_history:
-            valid_qa = [qa for qa in qa_history if isinstance(qa, dict) and qa.get("question") and qa.get("answer")]
-            if valid_qa:
-                story.append(Paragraph("8. Interactive Research Q&A Sessions", h1_style))
-                for i, qa in enumerate(valid_qa[-6:], 1):
-                    q_text = clean_xml_text(qa.get("question", ""))
-                    story.append(Paragraph(f"<b>Q{i}: {q_text}</b>", h2_style))
-                    raw_answer = qa.get("answer", "")
-                    self._render_markdown_to_story(raw_answer, story, styles_dict, colors_dict, max_printable_width)
-                    story.append(Spacer(1, 4))
-                story.append(Spacer(1, 4))
-        
+
+        # Render full 17-section evidence-coded report body cleanly (Sections 1-17 + Q&A appendix)
+        body_start = md_content.find("## 1.")
+        md_sections = md_content[body_start:] if body_start != -1 else md_content
+        self._render_markdown_to_story(md_sections, story, styles_dict, colors_dict, max_printable_width)
+        story.append(Spacer(1, 4))
+
         # Footer
         story.append(HRFlowable(width="100%", thickness=1, color=c_border, spaceBefore=8, spaceAfter=4))
         story.append(Paragraph("<i>Report generated autonomously by ScrutinAI - Research Gap Finder(Elite Academic Discovery Assistant)</i>", subtitle_style))

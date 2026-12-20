@@ -59,14 +59,14 @@ jobs:
         run: |
           python tests/test_smoke.py
 
-      - name: Execute AI Security Regression Suite
+      - name: Execute AI Security & Research Intelligence Regression Suite
         env:
           GROQ_API_KEY: "mock_test_key_for_ci_build"
           LLM_MODEL: "qwen/qwen3.8-27b"
           ANONYMIZED_TELEMETRY: "False"
           TOKENIZERS_PARALLELISM: "false"
         run: |
-          pytest security_tests -v
+          pytest tests security_tests -v
 
   deploy-to-render:
     name: Trigger Render Deployment

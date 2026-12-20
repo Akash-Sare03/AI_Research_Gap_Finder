@@ -49,6 +49,11 @@ _AI_DRIFT_MARKERS = (
     "neural network layer",
     "multi-agent debate",
     "quantum error correction",
+    "transformer",
+    "llm",
+    "retrieval-augmented",
+    "rag pipeline",
+    "vector database",
 )
 
 
@@ -93,8 +98,8 @@ class OutputGuard:
 
     def check_domain_consistency(self, source_text: str, generated_text: str, detected_domain: Optional[str] = None) -> bool:
         """
-        Detect domain drift such as agricultural insurance papers (e.g. PMFBY) being
-        falsely described as AI/ML research papers due to template/domain misclassification.
+        Detect domain drift such as agricultural insurance or operations papers being
+        falsely described as AI/ML research papers, or synthetic benchmarks misrepresented as real-world trials.
         Returns True if consistent, False if drift detected.
         """
         src_lower = (source_text or "").lower()
@@ -105,11 +110,16 @@ class OutputGuard:
         if src_is_agri:
             if "ai" in dom_lower or "machine learning" in dom_lower:
                 return False
-            # If the paper text does NOT discuss LLMs/transformers, generated report must not invent them
-            src_has_ai = bool(re.search(r"\b(?:llm|large language model|transformer|neural network)\b", src_lower))
-            gen_has_ai_drift = any(marker in gen_lower for marker in _AI_DRIFT_MARKERS)
-            if not src_has_ai and gen_has_ai_drift:
-                return False
+
+        src_has_ai = bool(re.search(r"\b(?:llm|large language model|transformer|neural network|multi-agent)\b", src_lower))
+        gen_has_ai_drift = any(re.search(r"\b" + re.escape(marker) + r"\b", gen_lower) for marker in _AI_DRIFT_MARKERS)
+        if not src_has_ai and gen_has_ai_drift and ("ai" not in dom_lower and "language model" not in dom_lower):
+            return False
+
+        from ..analysis.evidence_verifier import evidence_verifier
+
+        if evidence_verifier.detect_synthetic_benchmark_claims(generated_text, source_text):
+            return False
         return True
 
     def validate_llm_response(

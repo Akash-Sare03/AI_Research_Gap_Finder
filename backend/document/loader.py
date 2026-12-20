@@ -76,6 +76,13 @@ class DocumentLoader:
                 clean_title = fallback_title
             clean_authors = _sanitize_meta_text(metadata.get("/Author"), "")
             clean_year = _sanitize_meta_text(metadata.get("/CreationDate"), "")
+            combined_sample = "\n".join(p["content"] for p in pages[:3]).lower()
+            is_synthetic = bool(
+                re.search(
+                    r"\b(synthetic\s+(?:benchmark|research\s+paper|study|dataset|data)|fictional\s+(?:university|dining|institution|authors?)|simulated\s+study|all\s+data\s+are\s+synthetic)\b",
+                    combined_sample,
+                )
+            )
 
             return {
                 "paper_id": paper_id,
@@ -90,6 +97,7 @@ class DocumentLoader:
                 "year": clean_year,
                 "pages": pages,
                 "total_pages": max(num_pages, len(pages)),
+                "is_synthetic_study": is_synthetic,
                 "processed_at": datetime.now(timezone.utc).isoformat(),
                 "upload_timestamp": datetime.now(timezone.utc).isoformat(),
                 "document_status": "verified",
